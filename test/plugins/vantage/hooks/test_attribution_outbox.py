@@ -97,7 +97,10 @@ class HookTest(unittest.TestCase):
                 if i == 10:
                     classifier.write_text("v2")
                 turn = str(i)
-                self.assertEqual("Current attribution" in self.submit(turn, **options), reuse)
+                context = self.submit(turn, **options)
+                self.assertEqual("Current attribution" in context, reuse)
+                self.assertIn("Handle routine attribution silently", context)
+                self.assertIn("set_turn_attribution", context)
                 if i and "session" not in options:
                     self.tag(turn, "--replace", "purpose=research")
 

@@ -76,8 +76,10 @@ Usage reporting and classifier tags can still work.
 
 Each user prompt opens a turn snapshot. The hook captures Git and developer
 identity observations (including the effective Git `user.name` and `user.email`), model request fingerprints, and classifier tags. Setup
-installs the account classifier and refreshes its cached Markdown on session
-start. Within a session, a new turn inherits the previous prompt's classification
+installs the account classifier. On each `SessionStart` event, the hook checks
+Vantage for an update using the cached ETag. It keeps the cached Markdown if the
+server reports no change or the request fails. Prompts within an open session
+use the local cache. A new turn inherits the previous prompt's classification
 when the worktree, branch, and classifier contents match. Ordinary commits on
 a branch preserve the classification. Detached checkouts use the commit, and
 outside Git the hook uses the working directory. A task change in the same
