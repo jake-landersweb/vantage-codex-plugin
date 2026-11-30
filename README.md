@@ -36,6 +36,11 @@ session start refreshes it. To disconnect, ask Codex to remove Vantage telemetry
 If you configured telemetry with a pre-release build, rerun setup and review
 the updated hooks.
 
+After a plugin update, the first `SessionStart` can run the previously selected
+version while it refreshes `vantage/current`. Later hook events in that same
+session can use the new version as soon as the pointer changes. The new
+version's `SessionStart` logic runs the next time a session starts or resumes.
+
 If the hook keeps running an older version after a plugin update, or a
 reinstall removes every path in `vantage/current`, ask Codex to **“Set up
 Vantage telemetry”** again with the updated plugin installed. Setup rebuilds
