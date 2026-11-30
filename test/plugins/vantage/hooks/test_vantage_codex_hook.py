@@ -294,6 +294,25 @@ class VantageCodexHookTest(unittest.TestCase):
         self.assertEqual(1, command.returncode)
         self.assertEqual("Vantage attribution hook is not installed.\n", command.stderr)
 
+    @unittest.skipIf(os.name == "nt", "creating symlinks on Windows may require privileges")
+    def test_pointer_supports_a_symlinked_plugins_directory(self):
+        home = self.directory / "codex"
+        home.mkdir()
+        cache = self.directory / "external-plugins"
+        cache.mkdir()
+        (home / "plugins").symlink_to(cache, target_is_directory=True)
+        hook = self.cached_hook("installed", "0.3.2", "hook from symlinked cache")
+
+        HOOK.write_hook_pointer(self.pointer_environment())
+
+        pointer = home / "vantage/current"
+        self.assertEqual([str(hook)], pointer.read_text(encoding="utf-8").splitlines())
+        result = self.run_pointer()
+        self.assertEqual(
+            (0, "hook from symlinked cache\n", ""),
+            (result.returncode, result.stdout, result.stderr),
+        )
+
     def test_launcher_rejects_candidates_outside_plugins(self):
         allowed = self.cached_hook("installed", "0.3.2", "allowed hook")
         home = self.directory / "codex"

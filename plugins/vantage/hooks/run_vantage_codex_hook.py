@@ -27,13 +27,14 @@ def selected_hook():
                 return hook
         home = pathlib.Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
         lines = (home / "vantage" / "current").read_text(encoding="utf-8").split("\n")
+        plugins = (home / "plugins").resolve()
     except (OSError, RuntimeError, ValueError):
         return None
 
     for line in lines:
         candidate = pathlib.Path(line)
         if candidate.is_absolute():
-            hook = existing_hook(candidate, home / "plugins")
+            hook = existing_hook(candidate, plugins)
             if hook is not None:
                 return hook
     return None

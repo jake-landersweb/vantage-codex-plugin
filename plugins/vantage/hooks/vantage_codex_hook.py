@@ -398,7 +398,7 @@ def plugin_roots(env):
 
 def newest_hook(env):
     """Return installed hook paths in descending order of declared version."""
-    plugins = codex_home(env).resolve() / "plugins"
+    plugins = (codex_home(env) / "plugins").resolve()
     candidates = []
     for root in plugin_roots(env):
         hook = root / "hooks" / "vantage_codex_hook.py"
