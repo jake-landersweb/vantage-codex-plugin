@@ -175,11 +175,10 @@ def classifier_etag_path():
 def hook_handler(event_name):
     hooks_dir = managed_hooks_dir()
     shell_script = hooks_dir / "run_vantage_codex_hook.sh"
-    python_script = hooks_dir / "run_vantage_codex_hook.py"
     handler = {
         "type": "command",
         "command": "sh %s" % shlex.quote(str(shell_script)),
-        "commandWindows": subprocess.list2cmdline(["python3", "-I", str(python_script)]),
+        "commandWindows": bundled_hook()["windows_hook_command"](hooks_dir),
         "timeout": 15,
         "statusMessage": {
             "SessionStart": "Refreshing Vantage attribution",
@@ -302,6 +301,14 @@ def copy_managed_hook_scripts():
     for name in HOOK_SCRIPT_NAMES:
         source = BUNDLED_HOOKS_DIR / name
         write_file(destination / name, source.read_bytes(), mode=0o700)
+    if os.name == "nt":
+        interpreter = sys.executable.replace("'", "''")
+        launcher = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"& '{interpreter}' -I (Join-Path $PSScriptRoot 'run_vantage_codex_hook.py')\n"
+            "exit $LASTEXITCODE\n"
+        )
+        write_file(destination / "run_vantage_codex_hook.ps1", launcher.encode("utf-8-sig"))
 
 
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PostModelRequest", "Stop", "SessionEnd")
@@ -337,7 +344,7 @@ def remove_managed_hook_scripts():
     changed = False
     directory = managed_hooks_dir()
     paths = [directory / name for name in HOOK_SCRIPT_NAMES]
-    paths.append(directory.parent / "current")
+    paths.extend([directory / "run_vantage_codex_hook.ps1", directory.parent / "current"])
     for path in paths:
         try:
             path.unlink()

@@ -61,10 +61,11 @@ when the default Python lacks TLS 1.3. The hook launcher uses `python3` from
 `VANTAGE_CODEX_PYTHON` to its full executable path.
 
 On Windows, use the [Python Install Manager](https://docs.python.org/3/using/windows.html)
-and confirm that `python3 --version` reports Python 3.9 or newer. The MCP
-server and installed Windows hooks use the same `python3` command.
-If `python3` opens the Microsoft Store, check that the Python Install Manager
-is installed and its app execution aliases are enabled.
+and confirm that `python3 --version` reports Python 3.9 or newer so Codex can
+start the bundled MCP server. If `python3` opens the Microsoft Store, check that
+the Python Install Manager is installed and its app execution aliases are enabled.
+The installed hooks use the full path to the Python interpreter that ran setup.
+Rerun Vantage setup to refresh existing hooks or after moving that Python installation.
 Keep `CODEX_HOME` in a private directory in your Windows user profile so
 credentials inherit its access permissions.
 

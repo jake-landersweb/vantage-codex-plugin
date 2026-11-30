@@ -421,6 +421,13 @@ def write_hook_pointer(env):
     write_private_file(path, content)
 
 
+def windows_hook_command(directory):
+    return subprocess.list2cmdline([
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File",
+        str(directory / "run_vantage_codex_hook.ps1"),
+    ])
+
+
 def is_managed_hook(handler, directory):
     if not isinstance(handler, dict):
         return False
@@ -432,6 +439,7 @@ def is_managed_hook(handler, directory):
     )
     return (
         handler.get("command") in (shell_command, shell_command + " spool")
+        or handler.get("commandWindows") == windows_hook_command(directory)
         or handler.get("commandWindows") in windows_commands
     )
 
