@@ -1418,22 +1418,16 @@ def handle(db, name, payload, *, buffered_at=None):
     if turn and event == "UserPromptSubmit":
         rule = (f"read {shlex.quote(str(classifier))}" if classifier.is_file()
                 else "infer known PR, ticket, and purpose")
-        update = (f"{rule}, then call the vantage_local MCP tool set_turn_attribution with "
-                  f"session_id={session}, turn_id={turn}, and tags containing the complete "
-                  "classification as a JSON object with string values. Use classifier dimensions "
-                  "as object keys even if the classifier describes command-line flags. Omitted "
-                  "dimensions are cleared, and an empty object clears all dimensions.")
+        update = (f"{rule}, then call vantage_local.set_turn_attribution with "
+                  f"session_id={session}, turn_id={turn}.")
         if inherited is None:
             message = f"For this turn, {update}"
         else:
             message = (f"Current attribution: {json.dumps(inherited, ensure_ascii=True)}. "
-                       "Reuse it without reading the classifier or calling the tool unless the "
-                       f"task or attribution changed. If it changed, {update}")
+                       f"Reuse it unless the task or attribution changed. If changed, {update}")
         message += (
-            " Only include supported attribution values. Never include prompts, summaries, source "
-            "code, tool output, credentials, personal data, or local file paths in tags. Handle "
-            "routine attribution silently without mentioning it in progress updates or the final "
-            "reply. If the tool is blocked or fails, report that attribution was not saved."
+            " Never include prompts, summaries, source code, tool output, credentials, personal "
+            "data, or local paths in tags. Handle routine attribution silently."
         )
         print(
             json.dumps(

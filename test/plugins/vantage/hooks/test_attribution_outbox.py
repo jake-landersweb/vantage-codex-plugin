@@ -100,7 +100,8 @@ class HookTest(unittest.TestCase):
                 context = self.submit(turn, **options)
                 self.assertEqual("Current attribution" in context, reuse)
                 self.assertIn("Handle routine attribution silently", context)
-                self.assertIn("set_turn_attribution", context)
+                self.assertIn("Never include prompts, summaries, source code, tool output, credentials", context)
+                self.assertIn("vantage_local.set_turn_attribution", context)
                 if i and "session" not in options:
                     self.tag(turn, "--replace", "purpose=research")
 
