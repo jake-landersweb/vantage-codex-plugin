@@ -1424,7 +1424,8 @@ def handle(db, name, payload, *, buffered_at=None):
             message = f"For this turn, {update}"
         else:
             message = (f"Current attribution: {json.dumps(inherited, ensure_ascii=True)}. "
-                       f"Reuse it unless the task or attribution changed. If changed, {update}")
+                       "Reuse it without reading the classifier or calling the tool unless the "
+                       f"task or attribution changed. If changed, {update}")
         message += (
             " Never include prompts, summaries, source code, tool output, credentials, personal "
             "data, or local paths in tags. Handle routine attribution silently."
