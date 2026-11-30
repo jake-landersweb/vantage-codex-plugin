@@ -182,6 +182,10 @@ class VantageMcpTest(unittest.TestCase):
             writer = "vantage_codex_hook.py"
             (older / "hooks" / writer).write_text("raise SystemExit('stale hook')\n")
             shutil.copyfile(plugin_hooks / writer, newer / "hooks" / writer)
+            candidates = [(root / "hooks" / writer).resolve() for root in (newer, older)]
+            (vantage / "current").write_text(
+                "".join(f"{candidate}\n" for candidate in candidates), encoding="utf-8",
+            )
             endpoint, token = "http://127.0.0.1:1", "fixture-token"
             binding = hashlib.sha256((endpoint + "\0" + token).encode()).hexdigest()
             outbox = vantage / "outbox" / binding

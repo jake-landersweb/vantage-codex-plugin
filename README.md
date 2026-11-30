@@ -29,11 +29,13 @@ After editing the plugin, run `./bin/install-local` again to refresh the install
 In Codex, ask **“Set up Vantage telemetry.”** Complete the browser sign-in,
 trust the Vantage hooks in Settings > Hooks, and restart Codex. Setup uses
 the normal Codex home (`~/.codex`, or your existing `CODEX_HOME`) and merges
-the handlers into `hooks.json`. The stable launcher resolves the installed
-plugin hook. To disconnect, ask Codex to remove Vantage telemetry.
+the handlers into `hooks.json`. Setup writes the installed hook paths in
+`vantage/current` in preference order. The launcher reads that file and
+session start refreshes it. To disconnect, ask Codex to remove Vantage telemetry.
 
-If you configured telemetry with an earlier version, rerun setup and review
-the updated hooks to apply the shell and edit tool filter.
+If you configured telemetry with a pre-release build, rerun setup and review
+the updated hooks. If a plugin reinstall removes every path in
+`vantage/current`, rerun setup to refresh the file.
 
 The current pre-release ingest destination is **ingest-staging.vantage.sh**.
 Setup writes the native OTLP logs exporter and the attribution sender's
@@ -76,9 +78,11 @@ ask for approval for this write. For unattended runs, authorize `vantage_local.s
 in the host's tool approval settings before starting the session. When the host
 blocks the tool, new classifier tags cannot be saved.
 
-The hook checks for Git changes after shell and edit tools finish. It reuses
-local observations while the worktree's HEAD, current ref, and Git configuration
-are unchanged.
+The hook checks for Git changes at prompt, model-request, turn, and session
+boundaries. It reuses local observations while the worktree's HEAD, current
+ref, and Git configuration are unchanged. Codex turn attribution includes
+the running plugin version and, when observed at session start or resume,
+the configured Vantage hook events as a sorted JSON string.
 
 Hooks commit evidence to a private SQLite outbox under
 `${CODEX_HOME:-~/.codex}/vantage/outbox`. One detached sender per connection

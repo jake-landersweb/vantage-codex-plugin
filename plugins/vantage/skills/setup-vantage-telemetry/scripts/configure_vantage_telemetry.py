@@ -21,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from functools import lru_cache
 
 
 BEGIN = "# BEGIN Vantage telemetry (managed by the Vantage plugin; rerun setup to change it)"
@@ -179,31 +180,24 @@ def hook_handler(event_name):
         "type": "command",
         "command": "sh %s" % shlex.quote(str(shell_script)),
         "commandWindows": subprocess.list2cmdline(["python3", "-I", str(python_script)]),
-        "timeout": 3 if event_name == "SessionEnd" else 30,
-        "statusMessage": (
-            "Loading Vantage attribution"
-            if event_name == "SessionStart"
-            else "Adding Vantage usage tags"
-        ),
+        "timeout": 15,
+        "statusMessage": {
+            "SessionStart": "Refreshing Vantage attribution",
+            "UserPromptSubmit": "Loading Vantage attribution",
+        }.get(event_name, "Recording Vantage usage"),
     }
     if event_name == "Stop":
         handler["async"] = True
     return handler
 
 
+@lru_cache(maxsize=1)
+def bundled_hook():
+    return runpy.run_path(str(BUNDLED_HOOKS_DIR / "vantage_codex_hook.py"))
+
+
 def is_managed_hook(handler):
-    if not isinstance(handler, dict):
-        return False
-    expected = hook_handler("SessionStart")
-    python_script = str(managed_hooks_dir() / "run_vantage_codex_hook.py")
-    legacy_windows = (
-        subprocess.list2cmdline(["python", "-I", python_script]),
-        subprocess.list2cmdline(["py", "-3", "-I", python_script]),
-    )
-    return (
-        handler.get("command") == expected["command"]
-        or handler.get("commandWindows") in (expected["commandWindows"], *legacy_windows)
-    )
+    return bundled_hook()["is_managed_hook"](handler, managed_hooks_dir())
 
 
 def remove_managed_hook_handlers(groups):
@@ -308,9 +302,8 @@ def copy_managed_hook_scripts():
         write_file(destination / name, source.read_bytes(), mode=0o700)
 
 
-HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PostModelRequest", "SubagentStart",
-               "PostToolUse", "Stop", "SessionEnd")
-POST_TOOL_MATCHER = r"^(Bash|Edit|Write|MultiEdit|exec_command|apply_patch|shell|shell_command)$"
+HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PostModelRequest", "Stop", "SessionEnd")
+LEGACY_HOOK_EVENTS = ("PreToolUse", "PostToolUse", "SubagentStart")
 
 
 def save_connection(token):
@@ -326,22 +319,13 @@ def save_connection(token):
 def install_user_hooks():
     payload = load_user_hooks()
     hooks = dict(payload.get("hooks") or {})
-    if "PreToolUse" in hooks:
-        remaining, changed = remove_managed_hook_handlers(hooks["PreToolUse"])
-        if changed:
-            if remaining:
-                hooks["PreToolUse"] = remaining
-            else:
-                del hooks["PreToolUse"]
+    strip_managed_hooks(hooks)
     for event_name in HOOK_EVENTS:
-        groups, _changed = remove_managed_hook_handlers(hooks.get(event_name, []))
-        group = {"hooks": [hook_handler(event_name)]}
-        if event_name == "PostToolUse":
-            group["matcher"] = POST_TOOL_MATCHER
-        groups.append(group)
-        hooks[event_name] = groups
+        hooks.setdefault(event_name, []).append({"hooks": [hook_handler(event_name)]})
     payload["hooks"] = hooks
 
+    hook = bundled_hook()
+    hook["write_hook_pointer"](os.environ)
     copy_managed_hook_scripts()
     write_user_hooks(payload)
     return user_hooks_path()
@@ -350,8 +334,9 @@ def install_user_hooks():
 def remove_managed_hook_scripts():
     changed = False
     directory = managed_hooks_dir()
-    for name in HOOK_SCRIPT_NAMES:
-        path = directory / name
+    paths = [directory / name for name in HOOK_SCRIPT_NAMES]
+    paths.append(directory.parent / "current")
+    for path in paths:
         try:
             path.unlink()
             changed = True
@@ -365,20 +350,26 @@ def remove_managed_hook_scripts():
     return changed
 
 
+def strip_managed_hooks(hooks):
+    changed = False
+    for event_name in (*HOOK_EVENTS, *LEGACY_HOOK_EVENTS):
+        if event_name not in hooks:
+            continue
+        groups, event_changed = remove_managed_hook_handlers(hooks[event_name])
+        if event_changed:
+            changed = True
+            if groups:
+                hooks[event_name] = groups
+            else:
+                del hooks[event_name]
+    return changed
+
+
 def remove_user_hooks():
     path = user_hooks_path()
     payload = load_user_hooks()
     hooks = dict(payload.get("hooks") or {})
-    changed = False
-    for event_name in (*HOOK_EVENTS, "PreToolUse"):
-        if event_name not in hooks:
-            continue
-        groups, event_changed = remove_managed_hook_handlers(hooks[event_name])
-        changed = changed or event_changed
-        if groups:
-            hooks[event_name] = groups
-        else:
-            hooks.pop(event_name, None)
+    changed = strip_managed_hooks(hooks)
 
     if changed:
         if hooks:
@@ -620,7 +611,7 @@ def wait_for_setup_credentials(code_verifier, authorization_expires_at):
 
 def verify_attribution_transport(token):
     try:
-        hook = runpy.run_path(str(BUNDLED_HOOKS_DIR / "vantage_codex_hook.py"))
+        hook = bundled_hook()
         hook["export"]("vantage-agent-hook", [], token=token,
                        endpoint=INGEST_ENDPOINT.removesuffix("/v1/logs").rstrip("/"))
     except (ImportError, OSError, RuntimeError, subprocess.SubprocessError) as error:

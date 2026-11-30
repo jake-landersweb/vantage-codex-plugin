@@ -405,6 +405,11 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
     def test_installs_user_hooks_without_replacing_existing_hooks(self):
         with tempfile.TemporaryDirectory() as codex_home:
             hooks_path = pathlib.Path(codex_home) / "hooks.json"
+            plugin = pathlib.Path(codex_home) / "plugins/cache/workspace-directory/vantage/installed"
+            hook = plugin / "hooks/vantage_codex_hook.py"
+            hook.parent.mkdir(parents=True)
+            hook.touch()
+            (plugin / "plugin.json").write_text(json.dumps({"version": "0.5.4"}), encoding="utf-8")
             existing = {
                 "hooks": {
                     "PostToolUse": [{"hooks": [{"type": "command", "command": "echo existing"}]}],
@@ -421,6 +426,7 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
                     "hooks": [{"type": "command", "commandWindows": legacy_windows}],
                 }]
                 previous["hooks"]["PostToolUse"].append({"hooks": [MODULE.hook_handler("PostToolUse")]})
+                previous["hooks"]["SubagentStart"] = [{"hooks": [MODULE.hook_handler("SubagentStart")]}]
                 legacy_py = MODULE.subprocess.list2cmdline([
                     "py", "-3", "-I", str(MODULE.managed_hooks_dir() / "run_vantage_codex_hook.py"),
                 ])
@@ -435,12 +441,16 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
                 MODULE.install_user_hooks()
                 payload = json.loads(hooks_path.read_text(encoding="utf-8"))
                 self.assertEqual([unrelated_pre_hook], payload["hooks"]["PreToolUse"])
-                self.assertEqual(existing["hooks"]["PostToolUse"], payload["hooks"]["PostToolUse"][:1])
-                matcher = payload["hooks"]["PostToolUse"][-1]["matcher"]
-                self.assertRegex("Bash", matcher)
-                self.assertRegex("apply_patch", matcher)
-                self.assertNotRegex("mcp__example__read", matcher)
-                self.assertTrue(payload["hooks"]["PostToolUse"][-1]["hooks"][0]["commandWindows"].startswith("python3 -I "))
+                self.assertEqual(existing["hooks"]["PostToolUse"], payload["hooks"]["PostToolUse"])
+                self.assertNotIn("SubagentStart", payload["hooks"])
+                self.assertEqual(
+                    ("SessionStart", "UserPromptSubmit", "PostModelRequest", "Stop", "SessionEnd"),
+                    MODULE.HOOK_EVENTS,
+                )
+                self.assertEqual(
+                    {str(hook.resolve())},
+                    set((installed.parent / "current").read_text(encoding="utf-8").splitlines()),
+                )
                 self.assertEqual("echo start", payload["hooks"]["SessionStart"][0]["hooks"][0]["command"])
                 for event_name in MODULE.HOOK_EVENTS:
                     managed = [
@@ -450,8 +460,10 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
                         if MODULE.is_managed_hook(handler)
                     ]
                     self.assertEqual(1, len(managed))
+                    self.assertEqual(15, managed[0]["timeout"])
+                    self.assertEqual(event_name == "Stop", managed[0].get("async", False))
+                    self.assertTrue(managed[0]["commandWindows"].startswith("python3 -I "))
                     if event_name == "SessionEnd":
-                        self.assertEqual(3, managed[0]["timeout"])
                         self.assertEqual(1, len(payload["hooks"][event_name]))
                 self.assertIn(
                     "run_vantage_codex_hook.py",
@@ -517,6 +529,7 @@ exporter = { otlp-http = { endpoint = "https://ingest-staging.vantage.sh/v1/logs
             self.assertEqual("", stderr.getvalue())
             self.assertEqual(config, config_path.read_text(encoding="utf-8"))
             self.assertFalse(hooks_path.exists())
+            self.assertFalse((pathlib.Path(codex_home) / "vantage/current").exists())
 
     def test_invalid_user_hooks_are_not_overwritten(self):
         with tempfile.TemporaryDirectory() as codex_home:

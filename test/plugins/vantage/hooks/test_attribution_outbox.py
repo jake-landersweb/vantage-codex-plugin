@@ -5,6 +5,8 @@ import datetime
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import shlex
+import sqlite3
 import threading
 import time
 import sys
@@ -187,6 +189,7 @@ class HookTest(unittest.TestCase):
             [row["event.name"] for row in events], [store.TURN, store.REQUEST]
         )
         self.assertEqual(events[1]["session.id"], "child")
+        self.assertEqual(json.loads(events[0]["state"])["parent_session"], "parent")
         self.assertNotIn("never forward", json.dumps(events))
         key = ("codex", "child", "turn")
         with store.write(self.db):
@@ -243,7 +246,7 @@ class HookTest(unittest.TestCase):
         self.assertNotIn("git.user.email", self.payloads()[-1])
         self.assertNotIn("git.user.name", self.payloads()[-1])
 
-    def test_post_tool_observes_git_changes_without_spawning_git_for_stable_refs(self):
+    def test_codex_observes_git_at_model_and_turn_boundaries(self):
         git_environment = patch.dict(
             os.environ,
             {key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
@@ -274,20 +277,22 @@ class HookTest(unittest.TestCase):
         self.db = store.connect()
         self.addCleanup(self.db.close)
 
+        model = dict(p, hook_event_name="PostModelRequest")
         tool = dict(p, hook_event_name="PostToolUse", tool_name="Bash")
         with patch.object(store, "run_git", wraps=store.run_git) as run_git:
-            handle(self.db, "codex", dict(p, hook_event_name="PreToolUse", tool_name="Bash"))
-            handle(self.db, "codex", dict(tool, tool_name="update_plan"))
+            previous = self.payloads()
             handle(self.db, "codex", tool)
+            self.assertEqual(previous, self.payloads())
+            handle(self.db, "codex", model)
             run_git.assert_not_called()
             git(tree, "commit", "-qm", "advance", "--allow-empty")
             advanced = git(tree, "rev-parse", "HEAD")
-            handle(self.db, "codex", tool)
+            handle(self.db, "codex", model)
             self.assertEqual([call.args[1] for call in run_git.call_args_list], ["rev-parse"])
             git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/emily/feature")
-            handle(self.db, "codex", tool)
+            handle(self.db, "codex", model)
             git(tree, "checkout", "--detach", "-q", initial)
-            handle(self.db, "codex", tool)
+            handle(self.db, "codex", dict(p, hook_event_name="Stop"))
 
         states = json.loads(self.payloads()[-1]["state"])["git"]
         facts = [state["facts"] for state in states]
@@ -452,7 +457,7 @@ class HookTest(unittest.TestCase):
         sessions = [str(uuid.uuid4()) for _ in range(2)]
         paths = []
         for session in sessions:
-            self.db.execute("INSERT INTO sessions VALUES ('codex',?,?,0)", (session, str(self.root)))
+            self.db.execute("INSERT INTO sessions(agent,session,home) VALUES ('codex',?,?)", (session, str(self.root)))
             path = folder / f"rollout-{session}.jsonl"
             paths.append(path)
             record = {"timestamp": "2026-01-01T00:00:00Z", "type": "token_usage_record",
@@ -470,9 +475,108 @@ class HookTest(unittest.TestCase):
         recover(self.db)
         self.assertEqual(len(self.payloads()), 4)
 
+    def test_session_start_refreshes_the_pointer_when_cache_changes(self):
+        home = self.root / "codex"
+        cache = home / "plugins/cache/workspace-directory/vantage"
+
+        def install(version):
+            root = cache / version
+            hook = root / "hooks/vantage_codex_hook.py"
+            hook.parent.mkdir(parents=True)
+            hook.touch()
+            (root / "plugin.json").write_text(json.dumps({"version": version}), encoding="utf-8")
+            return str(hook.resolve())
+
+        first = install("0.5.4")
+        pointer = home / "vantage/current"
+        payload = {"session_id": "session", "hook_event_name": "SessionStart", "cli_version": "test"}
+        with patch.dict(os.environ, CODEX_HOME=str(home)):
+            handle(self.db, "codex", payload)
+            self.assertEqual([first], pointer.read_text(encoding="utf-8").splitlines())
+            second = install("0.5.5")
+            handle(self.db, "codex", payload)
+            self.assertEqual([second, first], pointer.read_text(encoding="utf-8").splitlines())
+
+    def test_session_start_caches_managed_events_for_turn_records(self):
+        home = self.root / "codex home"
+        home.mkdir()
+        hooks_path = home / "hooks.json"
+        directory = home / "vantage/hooks"
+        shell = {"command": "sh " + shlex.quote(str(directory / "run_vantage_codex_hook.sh"))}
+        legacy = {"commandWindows": subprocess.list2cmdline([
+            "py", "-3", "-I", str(directory / "run_vantage_codex_hook.py"),
+        ])}
+        unrelated = {"command": "echo unrelated"}
+
+        def set_hooks(**events):
+            hooks = {event: [{"hooks": handlers}] for event, handlers in events.items()}
+            hooks_path.write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+
+        def event(kind, **fields):
+            handle(self.db, "codex", {
+                "session_id": "parent", "hook_event_name": kind, "cli_version": "test", **fields,
+            })
+
+        set_hooks(Stop=[legacy], FutureEvent=[shell, shell], Unrelated=[unrelated], SessionStart=[shell])
+        with patch.dict(os.environ, CODEX_HOME=str(home)), patch.object(
+            store, "registered_hook_events", wraps=store.registered_hook_events
+        ) as read_events:
+            event("SessionStart")
+            set_hooks(Stop=[shell])
+            self.db.close()
+            self.db = store.connect()
+            self.addCleanup(self.db.close)
+            event("Stop", turn_id="first")
+            event("PostModelRequest", agent_id="child", turn_id="child-turn")
+            read_events.assert_called_once_with(home)
+            expected = '["FutureEvent","SessionStart","Stop"]'
+            before, child, request = self.payloads()
+            self.assertEqual(before[store.HOOK_EVENTS_ATTRIBUTE], expected)
+            self.assertEqual(child[store.HOOK_EVENTS_ATTRIBUTE], expected)
+            self.assertNotIn(store.HOOK_EVENTS_ATTRIBUTE, request)
+            version = json.loads(store.PLUGIN_MANIFEST.read_text(encoding="utf-8"))["version"]
+            self.assertEqual(before["vantage.plugin.version"], version)
+
+            event("SessionStart")
+            event("Stop", turn_id="second")
+            self.assertEqual(self.payloads()[-1][store.HOOK_EVENTS_ATTRIBUTE], '["Stop"]')
+            self.assertEqual(read_events.call_count, 2)
+
+            hooks_path.write_text("{malformed", encoding="utf-8")
+            event("SessionStart")
+            event("Stop", turn_id="third")
+            self.assertNotIn(store.HOOK_EVENTS_ATTRIBUTE, self.payloads()[-1])
+
+            hooks_path.unlink()
+            event("SessionStart")
+            event("Stop", turn_id="fourth")
+            self.assertEqual(self.payloads()[-1][store.HOOK_EVENTS_ATTRIBUTE], "[]")
+
+    def test_existing_session_database_preserves_offsets_when_adding_hook_events(self):
+        state = self.root / "legacy-state"
+        state.mkdir()
+        with closing(sqlite3.connect(state / "state.sqlite", isolation_level=None)) as db:
+            db.execute(
+                "CREATE TABLE sessions (agent TEXT, session TEXT, home TEXT, offset INTEGER DEFAULT 0, "
+                "PRIMARY KEY(agent, session))"
+            )
+            db.execute("INSERT INTO sessions VALUES ('codex','legacy','home',123)")
+        with patch.object(store, "STATE", state), closing(store.connect()) as db:
+            self.assertEqual(
+                db.execute("SELECT session, offset, managed_hook_events FROM sessions").fetchall(),
+                [("legacy", 123, None)],
+            )
+            handle(db, "codex", {
+                "session_id": "legacy", "turn_id": "turn", "hook_event_name": "Stop", "cli_version": "test",
+            })
+            row = json.loads(db.execute("SELECT payload FROM outbox").fetchone()[0])
+            self.assertNotIn(store.HOOK_EVENTS_ATTRIBUTE, row)
+
     def test_resume_refreshes_version_without_rewriting_historical_requests(self):
         payload = {"session_id": "session", "hook_event_name": "SessionStart"}
-        with patch.object(store, "installed_version", side_effect=["1.0", "2.0"]) as lookup, patch.object(
+        with patch.dict(os.environ, CODEX_HOME=str(self.root)), patch.object(
+            store, "installed_version", side_effect=["1.0", "2.0"]
+        ) as lookup, patch.object(
             store.time, "time_ns", return_value=10
         ) as clock:
             handle(self.db, "codex", payload)
@@ -540,7 +644,7 @@ class HookTest(unittest.TestCase):
     def test_recovery_handles_partial_lines_parent_history_and_retries(self):
         session = str(uuid.uuid4())
         self.db.execute(
-            "INSERT INTO sessions VALUES ('codex',?,?,0)", (session, str(self.root))
+            "INSERT INTO sessions(agent,session,home) VALUES ('codex',?,?)", (session, str(self.root))
         )
         folder = self.root / "sessions"
         folder.mkdir()
