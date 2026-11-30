@@ -426,6 +426,7 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
                     "hooks": [{"type": "command", "commandWindows": legacy_windows}],
                 }]
                 previous["hooks"]["PostToolUse"].append({"hooks": [MODULE.hook_handler("PostToolUse")]})
+                previous["hooks"]["PostModelRequest"] = [{"hooks": [MODULE.hook_handler("Stop")]}]
                 previous["hooks"]["SubagentStart"] = [{"hooks": [MODULE.hook_handler("SubagentStart")]}]
                 legacy_py = MODULE.subprocess.list2cmdline([
                     "py", "-3", "-I", str(MODULE.managed_hooks_dir() / "run_vantage_codex_hook.py"),
@@ -452,6 +453,7 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
                     set((installed.parent / "current").read_text(encoding="utf-8").splitlines()),
                 )
                 self.assertEqual("echo start", payload["hooks"]["SessionStart"][0]["hooks"][0]["command"])
+                base_handler = MODULE.hook_handler("Stop")
                 for event_name in MODULE.HOOK_EVENTS:
                     managed = [
                         handler
@@ -462,7 +464,9 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
                     self.assertEqual(1, len(managed))
                     self.assertEqual(15, managed[0]["timeout"])
                     self.assertEqual(event_name == "Stop", managed[0].get("async", False))
-                    self.assertTrue(managed[0]["commandWindows"].startswith("python3 -I "))
+                    suffix = " spool" if event_name == "PostModelRequest" else ""
+                    self.assertEqual(base_handler["command"] + suffix, managed[0]["command"])
+                    self.assertEqual(base_handler["commandWindows"], managed[0]["commandWindows"])
                     if event_name == "SessionEnd":
                         self.assertEqual(1, len(payload["hooks"][event_name]))
                 self.assertIn(
@@ -475,6 +479,10 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
                     json.dumps(payload["hooks"]),
                 )
 
+            self.assertEqual(
+                {"run_vantage_codex_hook.sh", "run_vantage_codex_hook.py"},
+                {path.name for path in installed.iterdir()},
+            )
             for name in MODULE.HOOK_SCRIPT_NAMES:
                 destination = installed / name
                 self.assertEqual(
@@ -489,6 +497,9 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
             hooks_path = pathlib.Path(codex_home) / "hooks.json"
             with mock.patch.dict(os.environ, {"CODEX_HOME": codex_home}):
                 MODULE.install_user_hooks()
+                spool = pathlib.Path(codex_home) / "vantage/model-requests"
+                spool.mkdir()
+                (spool / "request.fixture").touch()
                 payload = json.loads(hooks_path.read_text(encoding="utf-8"))
                 payload["hooks"]["Stop"].insert(
                     0,
@@ -501,6 +512,7 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
             payload = json.loads(hooks_path.read_text(encoding="utf-8"))
             self.assertEqual("echo keep-me", payload["hooks"]["Stop"][0]["hooks"][0]["command"])
             self.assertNotIn("SessionStart", payload["hooks"])
+            self.assertFalse(spool.exists())
             for name in MODULE.HOOK_SCRIPT_NAMES:
                 self.assertFalse((pathlib.Path(codex_home) / "vantage" / "hooks" / name).exists())
 

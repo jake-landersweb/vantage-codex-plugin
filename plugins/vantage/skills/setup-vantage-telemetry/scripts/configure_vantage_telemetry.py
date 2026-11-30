@@ -186,6 +186,8 @@ def hook_handler(event_name):
             "UserPromptSubmit": "Loading Vantage attribution",
         }.get(event_name, "Recording Vantage usage"),
     }
+    if event_name == "PostModelRequest":
+        handler["command"] += " spool"
     if event_name == "Stop":
         handler["async"] = True
     return handler
@@ -342,6 +344,11 @@ def remove_managed_hook_scripts():
             changed = True
         except FileNotFoundError:
             pass
+    try:
+        shutil.rmtree(directory.parent / "model-requests")
+        changed = True
+    except FileNotFoundError:
+        pass
     for path in (directory, directory.parent):
         try:
             path.rmdir()

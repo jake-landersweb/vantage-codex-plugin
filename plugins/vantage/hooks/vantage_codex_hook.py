@@ -20,6 +20,7 @@ import shlex
 import shutil
 import sqlite3
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -28,7 +29,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -38,15 +39,6 @@ if os.name == "nt":
 else:
     import fcntl
 
-COMMON = (
-    "SessionStart",
-    "UserPromptSubmit",
-    "Stop",
-    "SessionEnd",
-)
-GIT_TOOLS = {
-    "Bash", "Edit", "Write", "MultiEdit", "exec_command", "apply_patch", "shell", "shell_command",
-}
 GIT_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 ORIGIN_HEAD = "refs/remotes/origin/HEAD"
 GIT_LAYOUT_OVERRIDES = {
@@ -69,9 +61,10 @@ class Agent:
 
 AGENTS = {
     "codex": Agent(
-        "turn_id", COMMON + ("PostModelRequest",), "agent_id"
+        "turn_id",
+        ("SessionStart", "UserPromptSubmit", "PostModelRequest", "Stop", "SessionEnd"),
+        "agent_id",
     ),
-    "claude_code": Agent("prompt_id", COMMON + ("PostToolUse",)),
 }
 
 
@@ -437,7 +430,10 @@ def is_managed_hook(handler, directory):
         subprocess.list2cmdline([*python, "-I", python_script])
         for python in (("python3",), ("python",), ("py", "-3"))
     )
-    return handler.get("command") == shell_command or handler.get("commandWindows") in windows_commands
+    return (
+        handler.get("command") in (shell_command, shell_command + " spool")
+        or handler.get("commandWindows") in windows_commands
+    )
 
 
 def registered_hook_events(home):
@@ -631,6 +627,7 @@ def connect():
         INSERT OR IGNORE INTO sender(id) VALUES(1);
         CREATE TABLE IF NOT EXISTS recovery_queue (session TEXT PRIMARY KEY, generation INTEGER);
         CREATE TABLE IF NOT EXISTS rollout_paths (session TEXT PRIMARY KEY, path TEXT);
+        CREATE TABLE IF NOT EXISTS model_request_receipts (name TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS versions_at (agent TEXT, session TEXT, at_ns INTEGER, version TEXT,
             PRIMARY KEY(agent,session,at_ns));
     """)
@@ -1265,7 +1262,51 @@ def prompt_attribution(db, key, context, changes):
     return inherited
 
 
-def handle(db, name, payload):
+def drain_model_requests(db, home):
+    spool = home / "vantage" / "model-requests"
+    pending = []
+    for path in spool.glob("request.*"):
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(metadata.st_mode):
+            pending.append((metadata.st_mtime_ns, path))
+    if not pending:
+        return
+
+    processed = []
+    with write(db):
+        receipts = db.execute("SELECT name FROM model_request_receipts").fetchall()
+        db.executemany(
+            "DELETE FROM model_request_receipts WHERE name=?",
+            [row for row in receipts if not (spool / row[0]).exists()],
+        )
+        for captured_at, path in sorted(pending):
+            try:
+                payload = json.loads(path.read_bytes())
+            except OSError:
+                continue
+            except (ValueError, RecursionError):
+                payload = None
+            if (
+                isinstance(payload, dict) and payload.get("hook_event_name") == "PostModelRequest"
+                and isinstance(payload.get("token_usage"), (dict, type(None)))
+                and (not OPT_IN or captured_at >= OPT_IN)
+                and db.execute("INSERT OR IGNORE INTO model_request_receipts VALUES (?)", (path.name,)).rowcount
+            ):
+                handle(db, "codex", payload, buffered_at=captured_at)
+            processed.append(path)
+    # Keep each file until its SQLite transaction commits. Receipts make a retry
+    # safe if the process stops after committing but before deleting the files.
+    for path in processed:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def handle(db, name, payload, *, buffered_at=None):
     global SOURCE
     agent = AGENTS[name]
     event = payload.get("hook_event_name")
@@ -1273,11 +1314,14 @@ def handle(db, name, payload):
     turn = identifier(payload.get(agent.turn_field))
     if not session or event not in agent.events:
         return
-    if event == "PostToolUse" and payload.get("tool_name") not in GIT_TOOLS:
-        return
     codex_session_start = name == "codex" and event == "SessionStart"
     configured_home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
     managed_events = None
+    if name == "codex" and event in {"SessionStart", "Stop", "SessionEnd"}:
+        try:
+            drain_model_requests(db, configured_home)
+        except (OSError, sqlite3.Error):
+            pass
     if event == "SessionStart":
         if codex_session_start:
             managed_events = registered_hook_events(configured_home)
@@ -1289,29 +1333,36 @@ def handle(db, name, payload):
     SOURCE = event
     model = identifier(payload.get("model"))
     version = identifier(payload.get("cli_version") or payload.get("agent_version"))
+    now = time.time_ns() if buffered_at is None else buffered_at
+    parent = None
+    if agent.child_owner_field and session != payload.get("session_id"):
+        parent = identifier(payload.get("session_id"))
     if not version and name == "codex" and (event == "SessionStart" or not db.execute(
         "SELECT 1 FROM cli_versions WHERE agent=? AND session=?", (name, session)).fetchone()):
-        version = installed_version() or "unknown"
+        if buffered_at is None:
+            version = installed_version() or "unknown"
+        elif parent:
+            observation = db.execute(
+                "SELECT version FROM versions_at WHERE agent=? AND session=? AND at_ns<=? "
+                "ORDER BY at_ns DESC LIMIT 1", (name, parent, now),
+            ).fetchone()
+            if observation:
+                version = observation[0]
     key = (name, session, turn)
-    now = time.time_ns()
     home = str(configured_home.resolve())
-    first = (
-        turn
-        and not db.execute(
+    identity = facts = None
+    if turn and buffered_at is None:
+        observe = event != "SessionStart" or not db.execute(
             "SELECT 1 FROM turns WHERE agent=? AND session=? AND turn=?", key
         ).fetchone()
-    )
-    observe = turn and (
-        first or event in {"PostToolUse", "UserPromptSubmit", "PostModelRequest", "Stop", "SessionEnd"}
-    )
-    identity = facts = None
-    if turn:
         salt = db.execute("SELECT salt FROM install WHERE id=1").fetchone()[0]
         facts, identity = git_observation(db, payload.get("cwd"), salt, observe=observe)
+        if not observe:
+            facts = None
     if turn and event == "UserPromptSubmit":
         classifier = Path(os.environ.get("VANTAGE_CLASSIFIER_FILE", Path(home) / "vantage/classifier.md")).expanduser()
         context = attribution_context(facts, payload.get("cwd"), classifier, salt)
-    with write(db):
+    with (write(db) if buffered_at is None else nullcontext()):
         db.execute(
             "INSERT OR IGNORE INTO sessions(agent,session,home) VALUES (?,?,?)",
             (name, session, home),
@@ -1343,14 +1394,12 @@ def handle(db, name, payload):
                 inherited = prompt_attribution(db, key, context, changes)
             if event in ("Stop", "SessionEnd"):
                 changes["ended_ns"] = now
-            if agent.child_owner_field and session != payload.get("session_id"):
-                parent = identifier(payload.get("session_id"))
-                if parent:
-                    changes["parent_session"] = parent
+            if parent:
+                changes["parent_session"] = parent
             snapshot(
                 db,
                 key,
-                facts=facts if observe else None,
+                facts=facts,
                 changes=changes,
                 timestamp=now,
             )
@@ -1361,7 +1410,7 @@ def handle(db, name, payload):
                     payload.get("token_usage"),
                     "model_hook",
                     timestamp=now,
-                    status=payload.get("status", "unknown"),
+                    status=identifier(payload.get("status")) or "unknown",
                     model=identifier(payload.get("model")),
                 )
         if event in {"SessionStart", "Stop", "SessionEnd"}:
@@ -1387,7 +1436,8 @@ def handle(db, name, payload):
                 }
             )
         )
-    launch(db)
+    if buffered_at is None:
+        launch(db)
 
 
 def main():
