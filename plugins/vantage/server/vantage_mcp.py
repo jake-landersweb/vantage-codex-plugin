@@ -374,7 +374,13 @@ def tool_definitions():
         },
         {
             "name": "set_turn_attribution",
-            "description": "Replace the classifier tags for the Codex turn identified by the Vantage hook.",
+            "description": (
+                "Replace classifier tags for the session and turn identified by the Vantage hook. "
+                "Pass the complete classification in tags using supported classifier dimension names "
+                "as keys and strings as values, even if the classifier describes command-line flags. "
+                "Omitted dimensions are cleared. Pass an empty object to clear all dimensions. "
+                "If the call is blocked or fails, report that attribution was not saved."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {

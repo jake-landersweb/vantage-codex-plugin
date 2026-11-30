@@ -61,10 +61,11 @@ when the default Python lacks TLS 1.3. The hook launcher uses `python3` from
 `VANTAGE_CODEX_PYTHON` to its full executable path.
 
 On Windows, use the [Python Install Manager](https://docs.python.org/3/using/windows.html)
-and confirm that `python3 --version` reports Python 3.9 or newer. The MCP
-server and installed Windows hooks use the same `python3` command.
-If `python3` opens the Microsoft Store, check that the Python Install Manager
-is installed and its app execution aliases are enabled.
+and confirm that `python3 --version` reports Python 3.9 or newer so Codex can
+start the bundled MCP server. If `python3` opens the Microsoft Store, check that
+the Python Install Manager is installed and its app execution aliases are enabled.
+The installed hooks use the full path to the Python interpreter that ran setup.
+Rerun Vantage setup to refresh existing hooks or after moving that Python installation.
 Keep `CODEX_HOME` in a private directory in your Windows user profile so
 credentials inherit its access permissions.
 
@@ -76,8 +77,10 @@ Usage reporting and classifier tags can still work.
 
 Each user prompt opens a turn snapshot. The hook captures Git and developer
 identity observations (including the effective Git `user.name` and `user.email`), model request fingerprints, and classifier tags. Setup
-installs the account classifier and refreshes its cached Markdown on session
-start. Within a session, a new turn inherits the previous prompt's classification
+installs the account classifier. On each `SessionStart` event, the hook checks
+Vantage for an update using the cached ETag. It keeps the cached Markdown if the
+server reports no change or the request fails. Prompts within an open session
+use the local cache. A new turn inherits the previous prompt's classification
 when the worktree, branch, and classifier contents match. Ordinary commits on
 a branch preserve the classification. Detached checkouts use the commit, and
 outside Git the hook uses the working directory. A task change in the same

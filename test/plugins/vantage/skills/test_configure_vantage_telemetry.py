@@ -402,6 +402,30 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
         self.assertEqual(config, result)
         browser_sign_in.assert_not_called()
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_installed_windows_hook_runs_without_python_on_path(self):
+        with tempfile.TemporaryDirectory(prefix="vantage hooks ") as codex_home, mock.patch.dict(
+            os.environ, {"CODEX_HOME": codex_home}
+        ):
+            MODULE.install_user_hooks()
+            (MODULE.managed_hooks_dir() / "run_vantage_codex_hook.py").write_text(
+                "import sys\nprint(sys.flags.isolated, sys.stdin.read().strip())\nraise SystemExit(7)\n",
+                encoding="utf-8",
+            )
+            windows_dir = pathlib.Path(os.environ["SystemRoot"])
+            powershell_dir = windows_dir / "System32/WindowsPowerShell/v1.0"
+            completed = MODULE.subprocess.run(
+                MODULE.hook_handler("SessionStart")["commandWindows"],
+                env={**os.environ, "PATH": str(powershell_dir)},
+                input="hook input\n",
+                capture_output=True,
+                text=True,
+                shell=True,
+                timeout=15,
+            )
+            self.assertEqual(7, completed.returncode, completed.stderr)
+            self.assertEqual("1 hook input", completed.stdout.strip())
+
     def test_installs_user_hooks_without_replacing_existing_hooks(self):
         with tempfile.TemporaryDirectory() as codex_home:
             hooks_path = pathlib.Path(codex_home) / "hooks.json"
@@ -470,19 +494,18 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
                     if event_name == "SessionEnd":
                         self.assertEqual(1, len(payload["hooks"][event_name]))
                 self.assertIn(
-                    "run_vantage_codex_hook.py",
+                    "run_vantage_codex_hook.ps1",
                     json.dumps(payload["hooks"]),
                 )
-                self.assertIn("-I", json.dumps(payload["hooks"]))
                 self.assertNotIn(
                     "vantage/hooks/vantage_codex_hook.py",
                     json.dumps(payload["hooks"]),
                 )
 
-            self.assertEqual(
-                {"run_vantage_codex_hook.sh", "run_vantage_codex_hook.py"},
-                {path.name for path in installed.iterdir()},
-            )
+            expected_scripts = set(MODULE.HOOK_SCRIPT_NAMES)
+            if os.name == "nt":
+                expected_scripts.add("run_vantage_codex_hook.ps1")
+            self.assertEqual(expected_scripts, {path.name for path in installed.iterdir()})
             for name in MODULE.HOOK_SCRIPT_NAMES:
                 destination = installed / name
                 self.assertEqual(
@@ -513,8 +536,7 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
             self.assertEqual("echo keep-me", payload["hooks"]["Stop"][0]["hooks"][0]["command"])
             self.assertNotIn("SessionStart", payload["hooks"])
             self.assertFalse(spool.exists())
-            for name in MODULE.HOOK_SCRIPT_NAMES:
-                self.assertFalse((pathlib.Path(codex_home) / "vantage" / "hooks" / name).exists())
+            self.assertFalse((pathlib.Path(codex_home) / "vantage" / "hooks").exists())
 
     def test_remove_reports_removed_hooks_when_configuration_is_unmanaged(self):
         config = """[otel]

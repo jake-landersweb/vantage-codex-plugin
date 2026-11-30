@@ -72,7 +72,9 @@ class HookTest(unittest.TestCase):
         self.submit("first")
         self.tag("first", "--set", "pr=10", "--source", "explicit")
         self.tag("first", "--set", "purpose=development", "--source", "inferred")
-        self.assertIn("Current attribution", self.submit("next", head="new"))
+        context = self.submit("next", head="new")
+        self.assertIn("Current attribution", context)
+        self.assertIn("without reading the classifier or calling the tool", context)
         state = json.loads(self.payloads()[-1]["state"])
         self.assertEqual(state["tags"], {"pr": "10", "purpose": "development"})
         self.assertEqual(state["tag_sources"], {"pr": "explicit", "purpose": "inferred"})
@@ -97,7 +99,11 @@ class HookTest(unittest.TestCase):
                 if i == 10:
                     classifier.write_text("v2")
                 turn = str(i)
-                self.assertEqual("Current attribution" in self.submit(turn, **options), reuse)
+                context = self.submit(turn, **options)
+                self.assertEqual("Current attribution" in context, reuse)
+                self.assertIn("Handle routine attribution silently", context)
+                self.assertIn("Never include prompts, summaries, source code, tool output, credentials", context)
+                self.assertIn("vantage_local.set_turn_attribution", context)
                 if i and "session" not in options:
                     self.tag(turn, "--replace", "purpose=research")
 

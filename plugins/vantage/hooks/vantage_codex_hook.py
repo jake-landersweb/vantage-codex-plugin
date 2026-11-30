@@ -421,6 +421,13 @@ def write_hook_pointer(env):
     write_private_file(path, content)
 
 
+def windows_hook_command(directory):
+    return subprocess.list2cmdline([
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File",
+        str(directory / "run_vantage_codex_hook.ps1"),
+    ])
+
+
 def is_managed_hook(handler, directory):
     if not isinstance(handler, dict):
         return False
@@ -432,6 +439,7 @@ def is_managed_hook(handler, directory):
     )
     return (
         handler.get("command") in (shell_command, shell_command + " spool")
+        or handler.get("commandWindows") == windows_hook_command(directory)
         or handler.get("commandWindows") in windows_commands
     )
 
@@ -1418,14 +1426,18 @@ def handle(db, name, payload, *, buffered_at=None):
     if turn and event == "UserPromptSubmit":
         rule = (f"read {shlex.quote(str(classifier))}" if classifier.is_file()
                 else "infer known PR, ticket, and purpose")
-        update = (f"call the vantage_local MCP tool set_turn_attribution with "
-                  f"session_id={session}, turn_id={turn}, and tags containing the complete "
-                  "classification as a JSON object ({} clears all dimensions)")
+        update = (f"{rule}, then call vantage_local.set_turn_attribution with "
+                  f"session_id={session}, turn_id={turn}.")
         if inherited is None:
-            message = f"For this turn, {rule} and {update}."
+            message = f"For this turn, {update}"
         else:
             message = (f"Current attribution: {json.dumps(inherited, ensure_ascii=True)}. "
-                       f"Only if the task or attribution changed, {rule} and {update}.")
+                       "Reuse it without reading the classifier or calling the tool unless the "
+                       f"task or attribution changed. If changed, {update}")
+        message += (
+            " Never include prompts, summaries, source code, tool output, credentials, personal "
+            "data, or local paths in tags. Handle routine attribution silently."
+        )
         print(
             json.dumps(
                 {
