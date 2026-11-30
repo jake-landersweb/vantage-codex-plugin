@@ -206,27 +206,26 @@ class HookTest(unittest.TestCase):
             store.snapshot(self.db, key, tags={"purpose": None})
         self.assertEqual(json.loads(self.payloads()[-1]["state"])["tags"], {})
 
+    @unittest.skipIf(os.name == "nt", "Windows records model requests through Python")
     def test_shell_spools_model_requests_until_stop(self):
         installed = self.root / "vantage/hooks"
         installed.mkdir(parents=True)
-        name = "spool_vantage_model_request.ps1" if os.name == "nt" else "spool_vantage_model_request.sh"
+        name = "run_vantage_codex_hook.sh"
         script = installed / name
         shutil.copyfile(Path(store.__file__).with_name(name), script)
-        command = (
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", str(script)]
-            if os.name == "nt" else ["sh", str(script)]
-        )
+        env = {**os.environ, "VANTAGE_CODEX_PYTHON": str(self.root / "missing-python")}
         request = {"hook_event_name": "PostModelRequest", "session_id": "parent",
                    "agent_id": "child", "turn_id": "turn", "status": "completed"}
         queue = self.root / "vantage/model-requests"
         for tokens in (12, 24):
             payload = dict(request, token_usage={"input_tokens": tokens}, error="private fixture")
-            subprocess.run(command, input=json.dumps(payload, indent=2).encode(), check=True)
+            subprocess.run(
+                ["sh", str(script), "spool"], input=json.dumps(payload, indent=2).encode(), env=env, check=True,
+            )
         self.assertEqual(len(list(queue.glob("request.*"))), 2)
         self.assertEqual(self.payloads(), [])
-        if os.name != "nt":
-            self.assertEqual(queue.stat().st_mode & 0o777, 0o700)
-            self.assertTrue(all(path.stat().st_mode & 0o777 == 0o600 for path in queue.iterdir()))
+        self.assertEqual(queue.stat().st_mode & 0o777, 0o700)
+        self.assertTrue(all(path.stat().st_mode & 0o777 == 0o600 for path in queue.iterdir()))
         self.db.execute("INSERT INTO versions_at VALUES ('codex', 'parent', 1, 'test-version')")
         (queue / "pending.incomplete").write_text("{")
         (queue / "request.invalid").write_text("{")

@@ -58,10 +58,7 @@ if not isinstance(PLUGIN_VERSION, str) or not PLUGIN_VERSION:
     PLUGIN_VERSION = "unknown"
 USER_AGENT = "vantage-codex-plugin/%s" % PLUGIN_VERSION
 BUNDLED_HOOKS_DIR = PLUGIN_ROOT / "hooks"
-HOOK_SCRIPT_NAMES = (
-    "run_vantage_codex_hook.sh", "run_vantage_codex_hook.py",
-    "spool_vantage_model_request.sh", "spool_vantage_model_request.ps1",
-)
+HOOK_SCRIPT_NAMES = ("run_vantage_codex_hook.sh", "run_vantage_codex_hook.py")
 MIN_PYTHON = (3, 9)
 MISSING_REQUIREMENTS_EXIT = 6
 TLS_ERROR_EXIT = 7
@@ -190,7 +187,7 @@ def hook_handler(event_name):
         }.get(event_name, "Recording Vantage usage"),
     }
     if event_name == "PostModelRequest":
-        handler["command"], handler["commandWindows"] = bundled_hook()["model_request_commands"](hooks_dir)
+        handler["command"] += " spool"
     if event_name == "Stop":
         handler["async"] = True
     return handler

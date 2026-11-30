@@ -430,20 +430,9 @@ def is_managed_hook(handler, directory):
         subprocess.list2cmdline([*python, "-I", python_script])
         for python in (("python3",), ("python",), ("py", "-3"))
     )
-    spool_shell, spool_windows = model_request_commands(directory)
     return (
-        handler.get("command") in (shell_command, spool_shell)
-        or handler.get("commandWindows") in (*windows_commands, spool_windows)
-    )
-
-
-def model_request_commands(directory):
-    return (
-        "sh %s" % shlex.quote(str(directory / "spool_vantage_model_request.sh")),
-        subprocess.list2cmdline([
-            "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
-            "-File", str(directory / "spool_vantage_model_request.ps1"),
-        ]),
+        handler.get("command") in (shell_command, shell_command + " spool")
+        or handler.get("commandWindows") in windows_commands
     )
 
 

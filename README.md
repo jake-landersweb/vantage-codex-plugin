@@ -94,10 +94,11 @@ ref, and Git configuration are unchanged. Codex turn attribution includes
 the running plugin version and, when observed at session start or resume,
 the configured Vantage hook events as a sorted JSON string.
 
-The model-request hook queues its input in private files under
+On macOS and Linux, the model-request hook queues its input in private files under
 `${CODEX_HOME:-~/.codex}/vantage/model-requests`. The turn-end hook reads those
 files in a batch and removes them after committing the evidence to SQLite.
 Session start and shutdown also drain files left by an interrupted turn.
+On Windows, the Python hook records each model request directly in SQLite.
 
 Hooks commit evidence to a private SQLite outbox under
 `${CODEX_HOME:-~/.codex}/vantage/outbox`. One detached sender per connection
