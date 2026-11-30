@@ -39,15 +39,6 @@ if os.name == "nt":
 else:
     import fcntl
 
-COMMON = (
-    "SessionStart",
-    "UserPromptSubmit",
-    "Stop",
-    "SessionEnd",
-)
-GIT_TOOLS = {
-    "Bash", "Edit", "Write", "MultiEdit", "exec_command", "apply_patch", "shell", "shell_command",
-}
 GIT_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 ORIGIN_HEAD = "refs/remotes/origin/HEAD"
 GIT_LAYOUT_OVERRIDES = {
@@ -70,9 +61,10 @@ class Agent:
 
 AGENTS = {
     "codex": Agent(
-        "turn_id", COMMON + ("PostModelRequest",), "agent_id"
+        "turn_id",
+        ("SessionStart", "UserPromptSubmit", "PostModelRequest", "Stop", "SessionEnd"),
+        "agent_id",
     ),
-    "claude_code": Agent("prompt_id", COMMON + ("PostToolUse",)),
 }
 
 
@@ -1332,8 +1324,6 @@ def handle(db, name, payload, *, buffered_at=None):
     session = agent.session(payload)
     turn = identifier(payload.get(agent.turn_field))
     if not session or event not in agent.events:
-        return
-    if event == "PostToolUse" and payload.get("tool_name") not in GIT_TOOLS:
         return
     codex_session_start = name == "codex" and event == "SessionStart"
     configured_home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
