@@ -41,7 +41,6 @@ else:
 COMMON = (
     "SessionStart",
     "UserPromptSubmit",
-    "PostToolUse",
     "Stop",
     "SessionEnd",
 )
@@ -70,9 +69,9 @@ class Agent:
 
 AGENTS = {
     "codex": Agent(
-        "turn_id", COMMON + ("PostModelRequest", "SubagentStart"), "agent_id"
+        "turn_id", COMMON + ("PostModelRequest",), "agent_id"
     ),
-    "claude_code": Agent("prompt_id", COMMON),
+    "claude_code": Agent("prompt_id", COMMON + ("PostToolUse",)),
 }
 
 
@@ -312,8 +311,10 @@ def git_observation(db, cwd, salt, *, observe=True):
 
 REQUEST = "vantage.request_correlation"
 TURN = "vantage.turn_attribution"
+HOOK_EVENTS_ATTRIBUTE = "vantage.plugin.hook_events"
 HOME = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
-PLUGIN_MANIFEST = Path(__file__).resolve().parents[1] / "plugin.json"
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+PLUGIN_MANIFEST = PLUGIN_ROOT / "plugin.json"
 try:
     PLUGIN_VERSION = json.loads(PLUGIN_MANIFEST.read_text(encoding="utf-8"))["version"]
 except (OSError, ValueError, TypeError, KeyError):
@@ -335,6 +336,132 @@ SOURCE = "tag"
 def codex_home(env):
     configured = str(env.get("CODEX_HOME", "")).strip()
     return Path(configured or "~/.codex").expanduser()
+
+
+SEMVER = re.compile(
+    r"^(?:v)?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+
+def version_key(value):
+    match = SEMVER.fullmatch(value)
+    if not match:
+        return None
+    major, minor, patch, prerelease = match.groups()
+    prerelease_key = ()
+    if prerelease is not None:
+        prerelease_key = tuple(
+            (0, int(part)) if part.isdigit() else (1, part)
+            for part in prerelease.split(".")
+        )
+    return (
+        int(major),
+        int(minor),
+        int(patch),
+        prerelease is None,
+        prerelease_key,
+    )
+
+
+def declared_version(plugin_root):
+    for manifest in (
+        plugin_root / "plugin.json",
+        plugin_root / ".codex-plugin" / "plugin.json",
+    ):
+        try:
+            payload = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        value = payload.get("version") if isinstance(payload, dict) else None
+        key = version_key(value) if isinstance(value, str) else None
+        if key is not None:
+            return key
+    return None
+
+
+def plugin_roots(env):
+    home = codex_home(env)
+    roots = [PLUGIN_ROOT]
+    for cache_root in (
+        home / "plugins" / "cache" / "workspace-directory" / "vantage",
+        home / "plugins" / "cache" / "vantage-codex-plugin" / "vantage",
+        home / "plugins" / "cache" / "vantage-codex-plugin",
+    ):
+        try:
+            roots.extend(path for path in cache_root.iterdir() if path.is_dir())
+        except OSError:
+            continue
+    return roots
+
+
+def newest_hook(env):
+    """Return installed hook paths in descending order of declared version."""
+    plugins = (codex_home(env) / "plugins").resolve()
+    candidates = []
+    for root in plugin_roots(env):
+        hook = root / "hooks" / "vantage_codex_hook.py"
+        try:
+            resolved = hook.resolve()
+            if not resolved.is_relative_to(plugins) or not resolved.is_file():
+                continue
+            if "\n" in str(resolved) or "\r" in str(resolved):
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        version = declared_version(root)
+        if version is not None:
+            candidates.append((version, str(root), resolved))
+    return list(dict.fromkeys(hook for _, _, hook in sorted(candidates, reverse=True)))
+
+
+def write_hook_pointer(env):
+    path = codex_home(env) / "vantage" / "current"
+    candidates = newest_hook(env)
+    content = "".join(f"{hook}\n" for hook in candidates).encode("utf-8")
+    try:
+        if path.read_bytes() == content:
+            return
+    except FileNotFoundError:
+        pass
+    write_private_file(path, content)
+
+
+def is_managed_hook(handler, directory):
+    if not isinstance(handler, dict):
+        return False
+    shell_command = "sh %s" % shlex.quote(str(directory / "run_vantage_codex_hook.sh"))
+    python_script = str(directory / "run_vantage_codex_hook.py")
+    windows_commands = (
+        subprocess.list2cmdline([*python, "-I", python_script])
+        for python in (("python3",), ("python",), ("py", "-3"))
+    )
+    return handler.get("command") == shell_command or handler.get("commandWindows") in windows_commands
+
+
+def registered_hook_events(home):
+    """Read the configured Vantage event names. None means the file could not be read."""
+    try:
+        payload = json.loads((home / "hooks.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "[]"
+    except (OSError, ValueError, RecursionError):
+        return None
+    hooks = payload.get("hooks", {}) if isinstance(payload, dict) else None
+    if not isinstance(hooks, dict):
+        return None
+    directory = home / "vantage" / "hooks"
+    events = [
+        event for event, groups in hooks.items()
+        if isinstance(groups, list) and any(
+            is_managed_hook(handler, directory)
+            for group in groups
+            if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+            for handler in group["hooks"]
+        )
+    ]
+    return json.dumps(sorted(events), separators=(",", ":"))
 
 
 def classifier_directory(env):
@@ -475,7 +602,7 @@ def connect():
     db.executescript("""
         CREATE TABLE IF NOT EXISTS sessions (
             agent TEXT, session TEXT, home TEXT, offset INTEGER DEFAULT 0,
-            PRIMARY KEY(agent, session));
+            managed_hook_events TEXT, PRIMARY KEY(agent, session));
         CREATE TABLE IF NOT EXISTS turns (
             agent TEXT, session TEXT, turn TEXT, revision INTEGER, state TEXT,
             PRIMARY KEY(agent, session, turn));
@@ -507,6 +634,11 @@ def connect():
         CREATE TABLE IF NOT EXISTS versions_at (agent TEXT, session TEXT, at_ns INTEGER, version TEXT,
             PRIMARY KEY(agent,session,at_ns));
     """)
+    if not any(column[1] == "managed_hook_events" for column in db.execute("PRAGMA table_info(sessions)")):
+        with write(db):
+            # Another hook process may have migrated the table while we waited for the write lock.
+            if not any(column[1] == "managed_hook_events" for column in db.execute("PRAGMA table_info(sessions)")):
+                db.execute("ALTER TABLE sessions ADD COLUMN managed_hook_events TEXT")
     return db
 
 
@@ -614,9 +746,16 @@ def snapshot(
     db.execute(
         "INSERT OR REPLACE INTO turns VALUES (?,?,?,?,?)", (*key, revision + 1, encoded)
     )
-    enqueue(
-        db, TURN, key, {"revision": revision + 1, "state": encoded}, timestamp=timestamp
-    )
+    attrs = {"revision": revision + 1, "state": encoded}
+    if key[0] == "codex":
+        events = db.execute(
+            "SELECT managed_hook_events FROM sessions WHERE agent=? AND session IN (?,?) "
+            "AND managed_hook_events IS NOT NULL ORDER BY session=? DESC LIMIT 1",
+            (*key[:2], state.get("parent_session"), key[1]),
+        ).fetchone()
+        if events:
+            attrs[HOOK_EVENTS_ATTRIBUTE] = events[0]
+    enqueue(db, TURN, key, attrs, timestamp=timestamp)
 
 
 def correlation(
@@ -1136,7 +1275,16 @@ def handle(db, name, payload):
         return
     if event == "PostToolUse" and payload.get("tool_name") not in GIT_TOOLS:
         return
+    codex_session_start = name == "codex" and event == "SessionStart"
+    configured_home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+    managed_events = None
     if event == "SessionStart":
+        if codex_session_start:
+            managed_events = registered_hook_events(configured_home)
+            try:
+                write_hook_pointer(os.environ)
+            except (OSError, RuntimeError, ValueError):
+                pass
         refresh_classifier(os.environ, db=db)
     SOURCE = event
     model = identifier(payload.get("model"))
@@ -1146,7 +1294,7 @@ def handle(db, name, payload):
         version = installed_version() or "unknown"
     key = (name, session, turn)
     now = time.time_ns()
-    home = str(Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser().resolve())
+    home = str(configured_home.resolve())
     first = (
         turn
         and not db.execute(
@@ -1154,7 +1302,7 @@ def handle(db, name, payload):
         ).fetchone()
     )
     observe = turn and (
-        first or event in {"PostToolUse", "UserPromptSubmit", "Stop", "SessionEnd"}
+        first or event in {"PostToolUse", "UserPromptSubmit", "PostModelRequest", "Stop", "SessionEnd"}
     )
     identity = facts = None
     if turn:
@@ -1168,6 +1316,11 @@ def handle(db, name, payload):
             "INSERT OR IGNORE INTO sessions(agent,session,home) VALUES (?,?,?)",
             (name, session, home),
         )
+        if codex_session_start:
+            db.execute(
+                "UPDATE sessions SET managed_hook_events=? WHERE agent=? AND session=?",
+                (managed_events, name, session),
+            )
         if version:
             db.execute("INSERT OR REPLACE INTO versions_at VALUES (?,?,?,?)", (name, session, now, version))
             db.execute("INSERT OR REPLACE INTO cli_versions VALUES (?,?,?)", (name, session, version))
