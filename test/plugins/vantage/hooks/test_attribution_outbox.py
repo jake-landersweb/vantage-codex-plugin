@@ -6,6 +6,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import shlex
+import shutil
 import sqlite3
 import threading
 import time
@@ -32,6 +33,9 @@ class HookTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        home = patch.dict(os.environ, CODEX_HOME=str(self.root))
+        home.start()
+        self.addCleanup(home.stop)
         state = patch.object(store, "STATE", self.root / "state")
         state.start()
         self.addCleanup(state.stop)
@@ -201,6 +205,62 @@ class HookTest(unittest.TestCase):
         with store.write(self.db):
             store.snapshot(self.db, key, tags={"purpose": None})
         self.assertEqual(json.loads(self.payloads()[-1]["state"])["tags"], {})
+
+    def test_shell_spools_model_requests_until_stop(self):
+        installed = self.root / "vantage/hooks"
+        installed.mkdir(parents=True)
+        name = "spool_vantage_model_request.ps1" if os.name == "nt" else "spool_vantage_model_request.sh"
+        script = installed / name
+        shutil.copyfile(Path(store.__file__).with_name(name), script)
+        command = (
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", str(script)]
+            if os.name == "nt" else ["sh", str(script)]
+        )
+        request = {"hook_event_name": "PostModelRequest", "session_id": "parent",
+                   "agent_id": "child", "turn_id": "turn", "status": "completed"}
+        queue = self.root / "vantage/model-requests"
+        for tokens in (12, 24):
+            payload = dict(request, token_usage={"input_tokens": tokens}, error="private fixture")
+            subprocess.run(command, input=json.dumps(payload, indent=2).encode(), check=True)
+        self.assertEqual(len(list(queue.glob("request.*"))), 2)
+        self.assertEqual(self.payloads(), [])
+        if os.name != "nt":
+            self.assertEqual(queue.stat().st_mode & 0o777, 0o700)
+            self.assertTrue(all(path.stat().st_mode & 0o777 == 0o600 for path in queue.iterdir()))
+        self.db.execute("INSERT INTO versions_at VALUES ('codex', 'parent', 1, 'test-version')")
+        (queue / "pending.incomplete").write_text("{")
+        (queue / "request.invalid").write_text("{")
+
+        handle(self.db, "codex", dict(request, hook_event_name="Stop", cli_version="test"))
+
+        events = self.payloads()
+        model_requests = [event for event in events if event["event.name"] == store.REQUEST]
+        self.assertEqual([event["fp.input_tokens"] for event in model_requests], [12, 24])
+        self.assertEqual({event["session.id"] for event in model_requests}, {"child"})
+        self.assertEqual({event["agent.version"] for event in model_requests}, {"test-version"})
+        self.assertEqual(json.loads(events[0]["state"])["parent_session"], "parent")
+        self.assertNotIn("private fixture", json.dumps(events))
+        self.assertEqual(list(queue.iterdir()), [queue / "pending.incomplete"])
+        store.launch.assert_called_once_with(self.db)
+
+    def test_session_end_retries_after_interrupted_spool_cleanup(self):
+        queue = self.root / "vantage/model-requests"
+        queue.mkdir(parents=True)
+        request = {"hook_event_name": "PostModelRequest", "session_id": "s", "turn_id": "t"}
+        queued = queue / "request.fixture"
+        queued.write_text(json.dumps(request))
+        event = {"session_id": "s", "cli_version": "test"}
+        with patch.object(Path, "unlink", side_effect=PermissionError):
+            handle(self.db, "codex", dict(event, hook_event_name="Stop"))
+        self.assertTrue(queued.exists())
+        self.assertEqual(sum(row["event.name"] == store.REQUEST for row in self.payloads()), 1)
+        self.db.execute("DELETE FROM outbox")  # Simulate an acknowledgement before the retry.
+        (queue / "request.second").write_text(json.dumps(request))
+
+        handle(self.db, "codex", dict(event, hook_event_name="SessionEnd"))
+
+        self.assertEqual(sum(row["event.name"] == store.REQUEST for row in self.payloads()), 1)
+        self.assertEqual(list(queue.iterdir()), [])
 
     def test_git_identity_is_frozen_at_observation_for_live_late_and_recovered_events(
         self,
