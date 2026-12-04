@@ -80,7 +80,7 @@ class VantageCodexHookTest(unittest.TestCase):
             self.assertTrue(HOOK.refresh_classifier(env, stderr=io.StringIO()))
 
         request = opener.open.call_args.args[0]
-        self.assertEqual("https://api.staging.vantage.sh/plugins/classifier", request.full_url)
+        self.assertEqual("https://api.vantage.sh/plugins/classifier", request.full_url)
         self.assertEqual(
             HOOK.CLASSIFIER_TIMEOUT,
             opener.open.call_args.kwargs["timeout"],
@@ -95,6 +95,17 @@ class VantageCodexHookTest(unittest.TestCase):
             '"new"',
             (codex_home / "vantage" / "classifier.etag").read_text(encoding="utf-8"),
         )
+
+    def test_staging_connection_uses_staging_classifier(self):
+        with mock.patch.object(HOOK, "ENDPOINT", "https://ingest-staging.vantage.sh"):
+            self.assertEqual(
+                "https://api.staging.vantage.sh/plugins/classifier",
+                HOOK.classifier_endpoint({}),
+            )
+            self.assertEqual(
+                "http://127.0.0.1:8765/classifier",
+                HOOK.classifier_endpoint({"VANTAGE_CLASSIFIER_ENDPOINT": "http://127.0.0.1:8765/classifier"}),
+            )
 
     def test_classifier_tls_and_certificate_errors_keep_the_cache_and_have_separate_counters(self):
         codex_home = self.directory / "codex"

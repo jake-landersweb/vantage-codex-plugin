@@ -83,7 +83,7 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
         if exit_code != MODULE.TLS_ERROR_EXIT:
             self.assertNotIn("lacks TLS 1.3", stderr.getvalue())
 
-    def test_normal_home_installs_one_hook_and_shared_staging_connection(self):
+    def test_normal_home_installs_one_hook_and_shared_production_connection(self):
         profile_variable = "USERPROFILE" if os.name == "nt" else "HOME"
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {profile_variable: home, "CODEX_HOME": ""}), mock.patch.object(sys, "argv", ["setup"]):
             stderr = io.StringIO()
@@ -98,7 +98,8 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
             config = (root / "config.toml").read_text()
             connection = root / "vantage/connection.json"
             settings = json.loads(connection.read_text())
-            self.assertEqual("https://ingest-staging.vantage.sh", settings["endpoint"])
+            self.assertEqual("https://ingest.vantage.sh", settings["endpoint"])
+            self.assertIn('environment = "production"', config)
             self.assertIn(settings["endpoint"] + "/v1/logs", config)
             self.assertIn("Bearer " + settings["token"], config)
             if os.name != "nt":
@@ -314,6 +315,30 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
         self.assertEqual("", stdout)
         self.assertIn("classifier files are missing", stderr)
         self.assertEqual(config, result)
+
+    def test_managed_staging_connection_reauthorizes_for_production(self):
+        with mock.patch.object(MODULE, "INGEST_ENDPOINT", MODULE.STAGING_INGEST_ENDPOINT):
+            config = "[otel]\n%s\n" % "\n".join(MODULE.managed_block("staging-token", True))
+        self.assertIn('environment = "staging"', config)
+
+        with mock.patch.object(
+            MODULE, "browser_sign_in", return_value=("verifier", self.authorization_expires_at())
+        ) as browser_sign_in, mock.patch.object(
+            MODULE, "wait_for_setup_credentials", return_value=self.setup_credentials()
+        ), mock.patch.object(MODULE, "verify_ingest_token") as verify, mock.patch.object(
+            MODULE, "save_connection", wraps=MODULE.save_connection
+        ) as save_connection:
+            status, _, stderr, result = self.run_main(config, configured_assets=True)
+
+        self.assertEqual(0, status)
+        self.assertEqual("", stderr)
+        browser_sign_in.assert_called_once()
+        verify.assert_called_once_with("new-token")
+        save_connection.assert_called_once_with("new-token")
+        self.assertIn('environment = "production"', result)
+        self.assertIn("https://ingest.vantage.sh/v1/logs", result)
+        self.assertIn("Bearer new-token", result)
+        self.assertNotIn("staging-token", result)
 
     def test_saves_classifier_credential_and_markdown_privately(self):
         with tempfile.TemporaryDirectory() as codex_home:
