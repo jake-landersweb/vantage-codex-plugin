@@ -33,9 +33,8 @@ the handlers into `hooks.json`. Setup writes the installed hook paths in
 `vantage/current` in preference order. The launcher reads that file and
 session start refreshes it. To disconnect, ask Codex to remove Vantage telemetry.
 
-If you connected Codex to staging, rerun setup with the updated plugin and
-sign in to your production Vantage account. Setup replaces the staging exporter
-and hook connection with production credentials and refreshes the classifier.
+If you configured telemetry with a pre-release build, rerun setup and review
+the updated hooks.
 
 After a plugin update, the first `SessionStart` can run the previously selected
 version while it refreshes `vantage/current`. Later hook events in that same
@@ -48,7 +47,7 @@ Vantage telemetry”** again with the updated plugin installed. Setup rebuilds
 the pointer using the hook bundled with that plugin, so recovery works even
 when the hook selected by the old pointer can no longer refresh it.
 
-The default ingest destination is **ingest.vantage.sh**.
+The current pre-release ingest destination is **ingest-staging.vantage.sh**.
 Setup writes the native OTLP logs exporter and the attribution sender's
 connection from the same endpoint and credential. The sender uses verified
 TLS with OTLP/HTTP on Windows and OTLP/gRPC elsewhere. Setup requires
