@@ -26,12 +26,13 @@ from functools import lru_cache
 
 BEGIN = "# BEGIN Vantage telemetry (managed by the Vantage plugin; rerun setup to change it)"
 END = "# END Vantage telemetry"
-INGEST_ENDPOINT = os.environ.get("VANTAGE_CODEX_INGEST_ENDPOINT", "https://ingest-staging.vantage.sh/v1/logs")
+STAGING_INGEST_ENDPOINT = "https://ingest-staging.vantage.sh/v1/logs"
+INGEST_ENDPOINT = os.environ.get("VANTAGE_CODEX_INGEST_ENDPOINT", "https://ingest.vantage.sh/v1/logs")
 CLAIM_ENDPOINT = os.environ.get(
-    "VANTAGE_CODEX_CLAIM_ENDPOINT", "https://api.staging.vantage.sh/plugins/codex_telemetry_setup/claim"
+    "VANTAGE_CODEX_CLAIM_ENDPOINT", "https://api.vantage.sh/plugins/codex_telemetry_setup/claim"
 )
 AUTHORIZATION_ENDPOINT = os.environ.get(
-    "VANTAGE_CODEX_AUTHORIZATION_ENDPOINT", "https://console-staging.vantage.sh/codex/telemetry/authorize"
+    "VANTAGE_CODEX_AUTHORIZATION_ENDPOINT", "https://console.vantage.sh/codex/telemetry/authorize"
 )
 AUTHORIZATION_TIMEOUT = 60 * 60
 POLL_INTERVAL = 2
@@ -454,13 +455,14 @@ def inspect_otel(lines):
     return start, has_environment, sorted(conflicts)
 
 
-def vantage_exporter_token(lines):
+def vantage_exporter_token(lines, endpoint=None):
+    endpoint = endpoint or INGEST_ENDPOINT
     start, end = otel_section(lines)
     candidates = []
 
     for index, line in enumerate(lines):
         stripped = line.lstrip()
-        if not stripped or stripped.startswith("#") or INGEST_ENDPOINT not in line:
+        if not stripped or stripped.startswith("#") or endpoint not in line:
             continue
 
         in_otel = start is not None and start < index < end
@@ -494,9 +496,10 @@ def remove_managed_settings(lines):
     return result
 
 
-def managed_block(token, include_environment, *, environment="staging"):
+def managed_block(token, include_environment):
     lines = [BEGIN]
     if include_environment:
+        environment = "staging" if INGEST_ENDPOINT == STAGING_INGEST_ENDPOINT else "production"
         lines.append('environment = "%s"' % environment)
     lines += [
         'exporter = { otlp-http = { endpoint = "%s", protocol = "binary", headers = { authorization = "Bearer %s" } } }'
@@ -700,7 +703,7 @@ def main():
     try:
         lines, configured = remove_managed_block(original)
         otel_header, has_environment, conflicts = inspect_otel(lines)
-        existing_vantage_token = vantage_exporter_token(lines)
+        existing_vantage_token = vantage_exporter_token(lines) or vantage_exporter_token(lines, STAGING_INGEST_ENDPOINT)
         existing_vantage_endpoint = has_vantage_endpoint(lines)
     except ValueError as error:
         print("Could not read %s: %s" % (path, error), file=sys.stderr)

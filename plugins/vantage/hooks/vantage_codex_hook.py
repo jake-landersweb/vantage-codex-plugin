@@ -315,7 +315,8 @@ except (OSError, ValueError, TypeError, KeyError):
 if not isinstance(PLUGIN_VERSION, str) or not PLUGIN_VERSION:
     PLUGIN_VERSION = "unknown"
 USER_AGENT = f"vantage-codex-plugin/{PLUGIN_VERSION}"
-DEFAULT_CLASSIFIER_ENDPOINT = "https://api.staging.vantage.sh/plugins/classifier"
+DEFAULT_CLASSIFIER_ENDPOINT = "https://api.vantage.sh/plugins/classifier"
+STAGING_CLASSIFIER_ENDPOINT = "https://api.staging.vantage.sh/plugins/classifier"
 MAX_CLASSIFIER_BYTES = 64 * 1024
 CLASSIFIER_TIMEOUT = 2
 CONNECTION = HOME / "vantage" / "connection.json"
@@ -485,10 +486,12 @@ def classifier_etag_path(env):
 
 
 def classifier_endpoint(env):
-    return (
-        str(env.get("VANTAGE_CLASSIFIER_ENDPOINT", "")).strip()
-        or DEFAULT_CLASSIFIER_ENDPOINT
-    )
+    override = str(env.get("VANTAGE_CLASSIFIER_ENDPOINT", "")).strip()
+    if override:
+        return override
+    if ENDPOINT == "https://ingest-staging.vantage.sh":
+        return STAGING_CLASSIFIER_ENDPOINT
+    return DEFAULT_CLASSIFIER_ENDPOINT
 
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
