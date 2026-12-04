@@ -511,7 +511,8 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
                         if MODULE.is_managed_hook(handler)
                     ]
                     self.assertEqual(1, len(managed))
-                    self.assertEqual(15, managed[0]["timeout"])
+                    expected_timeout = 3 if event_name == "SessionEnd" else 15
+                    self.assertEqual(expected_timeout, managed[0]["timeout"])
                     self.assertEqual(event_name == "Stop", managed[0].get("async", False))
                     suffix = " spool" if event_name == "PostModelRequest" else ""
                     self.assertEqual(base_handler["command"] + suffix, managed[0]["command"])

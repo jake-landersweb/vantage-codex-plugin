@@ -180,7 +180,7 @@ def hook_handler(event_name):
         "type": "command",
         "command": "sh %s" % shlex.quote(str(shell_script)),
         "commandWindows": bundled_hook()["windows_hook_command"](hooks_dir),
-        "timeout": 15,
+        "timeout": 3 if event_name == "SessionEnd" else 15,
         "statusMessage": {
             "SessionStart": "Refreshing Vantage attribution",
             "UserPromptSubmit": "Loading Vantage attribution",
