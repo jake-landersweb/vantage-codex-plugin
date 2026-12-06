@@ -71,6 +71,13 @@ credentials inherit its access permissions.
 
 ## What gets recorded
 
+Set `VANTAGE_GITHUB_PR_ATTRIBUTION=1` in the environment that launches the
+coding agent to enable GitHub PR attribution. The plugin uses `gh` on
+its PATH with access to the repository on github.com. On turn completion it
+attempts a short lookup using the checkout's `origin` and branch, and reports
+`pull_request_id` (`owner/repo#number`) and `pull_request_url` for a verified
+match. GitHub credentials stay with `gh`.
+
 Repository, worktree, branch, and commit attribution use Git. If Git is
 unavailable, setup shows a warning and continues.
 Usage reporting and classifier tags can still work.

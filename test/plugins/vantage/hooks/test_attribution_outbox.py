@@ -68,6 +68,48 @@ class HookTest(unittest.TestCase):
         ):
             store.main()
 
+    def test_stop_exports_the_matching_fork_pr_without_inheriting_it(self):
+        self.submit("first")
+        self.tag("first", "--set", "purpose=development")
+        facts = {"repository": "github.com/fork/core", "branch": "feature", "head": "abc"}
+        candidates = [
+            {"number": 4, "repo": "fork/core", "ref": "feature", "sha": "old", "state": "closed"},
+            {"number": 7, "repo": "fork/core", "ref": "feature", "sha": "abc", "state": "closed"},
+            {"number": 9, "repo": "other/core", "ref": "feature", "sha": "abc", "state": "open"},
+        ]
+        responses = [{"fork": True, "full_name": "fork/core", "parent": "org/core"}, candidates]
+        stop = {"session_id": "s", "turn_id": "first", "hook_event_name": "Stop", "cli_version": "test"}
+        with patch.dict(os.environ, VANTAGE_GITHUB_PR_ATTRIBUTION="1"), patch.object(
+            store, "git_observation", return_value=(facts, None)
+        ), patch.object(store.subprocess, "run", side_effect=[
+            subprocess.CompletedProcess([], 0, stdout=json.dumps(response)) for response in responses
+        ]) as gh:
+            handle(self.db, "codex", stop)
+            handle(self.db, "codex", {**stop, "hook_event_name": "SessionEnd"})
+        self.assertEqual(gh.call_count, 2)
+        self.assertIn("repos/org/core/pulls", gh.call_args.args[0])
+        self.assertIn("head=fork:feature", gh.call_args.args[0])
+        state = json.loads(self.payloads()[-1]["state"])
+        self.assertEqual(state["tags"], {
+            "purpose": "development",
+            "pull_request_id": "org/core#7",
+            "pull_request_url": "https://github.com/org/core/pull/7",
+        })
+        self.assertNotIn("pull_request_url", self.submit("next"))
+        state = json.loads(self.payloads()[-1]["state"])
+        self.assertEqual(state["tags"], {"purpose": "development"})
+
+    def test_github_lookup_requires_opt_in_and_tolerates_timeout(self):
+        with patch.dict(os.environ, VANTAGE_GITHUB_PR_ATTRIBUTION="0"), patch.object(
+            store.subprocess, "run"
+        ) as gh:
+            self.assertEqual(store.github_pr_tags("github.com/org/core", "feature", "abc"), {})
+        gh.assert_not_called()
+        with patch.dict(os.environ, VANTAGE_GITHUB_PR_ATTRIBUTION="1"), patch.object(
+            store.subprocess, "run", side_effect=subprocess.TimeoutExpired("gh", 1)
+        ):
+            self.assertEqual(store.github_pr_tags("github.com/org/core", "feature", "abc"), {})
+
     def test_reuse_survives_commit_and_retry_preserves_override(self):
         self.submit("first")
         self.tag("first", "--set", "pr=10", "--source", "explicit")

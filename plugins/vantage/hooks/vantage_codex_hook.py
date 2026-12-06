@@ -127,6 +127,74 @@ def repository_name(remote):
     return ""
 
 
+GITHUB_REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}$)[A-Za-z0-9_.-]+", re.ASCII)
+GITHUB_PR_TIMEOUT = 1.5
+
+
+def github_pr_tags(repository, branch, head):
+    if os.environ.get("VANTAGE_GITHUB_PR_ATTRIBUTION") != "1" or not branch:
+        return {}
+    if not repository or not repository.startswith("github.com/"):
+        return {}
+    source = repository.removeprefix("github.com/")
+    if not GITHUB_REPOSITORY.fullmatch(source):
+        return {}
+
+    deadline = time.monotonic() + GITHUB_PR_TIMEOUT
+
+    def api(endpoint, *fields):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            result = subprocess.run(
+                ["gh", "api", "--hostname", "github.com", "--method", "GET", endpoint, *fields],
+                env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=remaining,
+                check=False,
+            )
+            return json.loads(result.stdout) if result.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return None
+
+    repo = api(f"repos/{source}", "--jq", "{full_name, fork, parent: .parent.full_name}")
+    if not isinstance(repo, dict):
+        return {}
+    base = repo.get("parent") if repo.get("fork") else repo.get("full_name")
+    if not isinstance(base, str) or not GITHUB_REPOSITORY.fullmatch(base):
+        return {}
+
+    candidates = api(
+        f"repos/{base}/pulls",
+        "-f", f"head={source.split('/')[0]}:{branch}",
+        "-f", "state=all",
+        "-f", "per_page=100",
+        "--jq", "map({number, state, repo: .head.repo.full_name, ref: .head.ref, sha: .head.sha})",
+    )
+    if not isinstance(candidates, list) or len(candidates) >= 100:
+        return {}
+    matches = [
+        pr for pr in candidates
+        if isinstance(pr, dict) and isinstance(pr.get("repo"), str)
+        and pr["repo"].lower() == source.lower() and pr.get("ref") == branch
+    ]
+    exact = [pr for pr in matches if head and pr.get("sha") == head]
+    matches = exact or [pr for pr in matches if pr.get("state") == "open"]
+    if len(matches) != 1:
+        return {}
+    number = matches[0].get("number")
+    if type(number) is not int or number <= 0:
+        return {}
+    return {
+        "pull_request_id": f"{base}#{number}",
+        "pull_request_url": f"https://github.com/{base}/pull/{number}",
+    }
+
+
 def git_layout(cwd):
     # Let Git handle explicit environment overrides and nonstandard repositories.
     if GIT_LAYOUT_OVERRIDES.intersection(os.environ) or any(key.startswith("GIT_CONFIG") for key in os.environ):
@@ -754,6 +822,12 @@ def snapshot(
     db.execute(
         "INSERT OR REPLACE INTO turns VALUES (?,?,?,?,?)", (*key, revision + 1, encoded)
     )
+    github_tags = state.get("github_pr_tags")
+    if github_tags:
+        exported = {**state, "tags": {**state["tags"], **github_tags}}
+        del exported["github_pr_tags"]
+        exported["tag_sources"] = {**state.get("tag_sources", {}), **dict.fromkeys(github_tags, "github")}
+        encoded = json.dumps(exported, sort_keys=True)
     attrs = {"revision": revision + 1, "state": encoded}
     if key[0] == "codex":
         events = db.execute(
@@ -1370,6 +1444,11 @@ def handle(db, name, payload, *, buffered_at=None):
         facts, identity = git_observation(db, payload.get("cwd"), salt, observe=observe)
         if not observe:
             facts = None
+    github_tags = {}
+    if facts and event in ("Stop", "SessionEnd") and os.environ.get("VANTAGE_GITHUB_PR_ATTRIBUTION") == "1":
+        prior = db.execute("SELECT state FROM turns WHERE agent=? AND session=? AND turn=?", key).fetchone()
+        if not prior or "ended_ns" not in json.loads(prior[0]):
+            github_tags = github_pr_tags(facts.get("repository"), facts.get("branch"), facts.get("head"))
     if turn and event == "UserPromptSubmit":
         classifier = Path(os.environ.get("VANTAGE_CLASSIFIER_FILE", Path(home) / "vantage/classifier.md")).expanduser()
         context = attribution_context(facts, payload.get("cwd"), classifier, salt)
@@ -1405,6 +1484,8 @@ def handle(db, name, payload, *, buffered_at=None):
                 inherited = prompt_attribution(db, key, context, changes)
             if event in ("Stop", "SessionEnd"):
                 changes["ended_ns"] = now
+                if github_tags:
+                    changes["github_pr_tags"] = github_tags
             if parent:
                 changes["parent_session"] = parent
             snapshot(
