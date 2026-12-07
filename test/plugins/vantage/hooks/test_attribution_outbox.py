@@ -76,7 +76,7 @@ class HookTest(unittest.TestCase):
             {"number": 4, "repo": "fork/core", "ref": "feature", "sha": "old", "state": "closed"},
             {
                 "number": 7, "repo": "fork/core", "ref": "feature", "sha": "abc",
-                "state": "closed", "created_at": "2026-11-04T10:00:00Z",
+                "state": "closed", "created_at": "2026-11-04T10:00:00Z", "title": "Fix attribution lookup",
             },
             {"number": 9, "repo": "other/core", "ref": "feature", "sha": "abc", "state": "open"},
         ]
@@ -95,6 +95,7 @@ class HookTest(unittest.TestCase):
         self.assertEqual(gh.call_count, 2)
         self.assertIn("repos/org/core/pulls", gh.call_args.args[0])
         self.assertIn("head=fork:feature", gh.call_args.args[0])
+        self.assertIn("title", gh.call_args.args[0][-1])
         _, rows = export.call_args.args
         state = json.loads(rows[-1][1]["state"])
         self.assertEqual(state["tags"], {
@@ -103,7 +104,9 @@ class HookTest(unittest.TestCase):
             "pull_request_url": "https://github.com/org/core/pull/7",
             "pull_request_provider": "github",
             "pull_request_opened_at": "2026-11-04T10:00:00Z",
+            "pull_request_title": "Fix attribution lookup",
         })
+        self.assertEqual(state["tag_sources"]["pull_request_title"], "github")
         self.assertNotIn("pull_request_url", self.submit("next"))
         state = json.loads(self.payloads()[-1]["state"])
         self.assertEqual(state["tags"], {"purpose": "development"})
