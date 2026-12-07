@@ -132,7 +132,7 @@ GITHUB_PR_TIMEOUT = 1.5
 
 
 def github_pr_tags(repository, branch, head):
-    if os.environ.get("VANTAGE_GITHUB_PR_ATTRIBUTION") != "1" or not branch:
+    if not branch:
         return {}
     if not repository or not repository.startswith("github.com/"):
         return {}
@@ -1445,7 +1445,7 @@ def handle(db, name, payload, *, buffered_at=None):
         if not observe:
             facts = None
     github_tags = {}
-    if facts and event in ("Stop", "SessionEnd") and os.environ.get("VANTAGE_GITHUB_PR_ATTRIBUTION") == "1":
+    if facts and event in ("Stop", "SessionEnd"):
         prior = db.execute("SELECT state FROM turns WHERE agent=? AND session=? AND turn=?", key).fetchone()
         if not prior or "ended_ns" not in json.loads(prior[0]):
             github_tags = github_pr_tags(facts.get("repository"), facts.get("branch"), facts.get("head"))

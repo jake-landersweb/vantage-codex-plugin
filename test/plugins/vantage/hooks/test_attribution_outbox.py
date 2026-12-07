@@ -79,7 +79,7 @@ class HookTest(unittest.TestCase):
         ]
         responses = [{"fork": True, "full_name": "fork/core", "parent": "org/core"}, candidates]
         stop = {"session_id": "s", "turn_id": "first", "hook_event_name": "Stop", "cli_version": "test"}
-        with patch.dict(os.environ, VANTAGE_GITHUB_PR_ATTRIBUTION="1"), patch.object(
+        with patch.object(
             store, "git_observation", return_value=(facts, None)
         ), patch.object(store.subprocess, "run", side_effect=[
             subprocess.CompletedProcess([], 0, stdout=json.dumps(response)) for response in responses
@@ -99,15 +99,11 @@ class HookTest(unittest.TestCase):
         state = json.loads(self.payloads()[-1]["state"])
         self.assertEqual(state["tags"], {"purpose": "development"})
 
-    def test_github_lookup_requires_opt_in_and_tolerates_timeout(self):
-        with patch.dict(os.environ, VANTAGE_GITHUB_PR_ATTRIBUTION="0"), patch.object(
-            store.subprocess, "run"
-        ) as gh:
-            self.assertEqual(store.github_pr_tags("github.com/org/core", "feature", "abc"), {})
+    def test_github_lookup_skips_other_hosts_and_tolerates_timeout(self):
+        with patch.object(store.subprocess, "run") as gh:
+            self.assertEqual(store.github_pr_tags("git.example.org/org/core", "feature", "abc"), {})
         gh.assert_not_called()
-        with patch.dict(os.environ, VANTAGE_GITHUB_PR_ATTRIBUTION="1"), patch.object(
-            store.subprocess, "run", side_effect=subprocess.TimeoutExpired("gh", 1)
-        ):
+        with patch.object(store.subprocess, "run", side_effect=subprocess.TimeoutExpired("gh", 1)):
             self.assertEqual(store.github_pr_tags("github.com/org/core", "feature", "abc"), {})
 
     def test_reuse_survives_commit_and_retry_preserves_override(self):
