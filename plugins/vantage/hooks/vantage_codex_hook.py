@@ -127,6 +127,74 @@ def repository_name(remote):
     return ""
 
 
+GITHUB_REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}$)[A-Za-z0-9_.-]+", re.ASCII)
+GITHUB_PR_TIMEOUT = 1.5
+
+
+def github_pr_tags(repository, branch, head):
+    if not branch:
+        return {}
+    if not repository or not repository.startswith("github.com/"):
+        return {}
+    source = repository.removeprefix("github.com/")
+    if not GITHUB_REPOSITORY.fullmatch(source):
+        return {}
+
+    deadline = time.monotonic() + GITHUB_PR_TIMEOUT
+
+    def api(endpoint, *fields):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            result = subprocess.run(
+                ["gh", "api", "--hostname", "github.com", "--method", "GET", endpoint, *fields],
+                env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=remaining,
+                check=False,
+            )
+            return json.loads(result.stdout) if result.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return None
+
+    repo = api(f"repos/{source}", "--jq", "{full_name, fork, parent: .parent.full_name}")
+    if not isinstance(repo, dict):
+        return {}
+    base = repo.get("parent") if repo.get("fork") else repo.get("full_name")
+    if not isinstance(base, str) or not GITHUB_REPOSITORY.fullmatch(base):
+        return {}
+
+    candidates = api(
+        f"repos/{base}/pulls",
+        "-f", f"head={source.split('/')[0]}:{branch}",
+        "-f", "state=all",
+        "-f", "per_page=100",
+        "--jq", "map({number, state, repo: .head.repo.full_name, ref: .head.ref, sha: .head.sha})",
+    )
+    if not isinstance(candidates, list) or len(candidates) >= 100:
+        return {}
+    matches = [
+        pr for pr in candidates
+        if isinstance(pr, dict) and isinstance(pr.get("repo"), str)
+        and pr["repo"].lower() == source.lower() and pr.get("ref") == branch
+    ]
+    exact = [pr for pr in matches if head and pr.get("sha") == head]
+    matches = exact or [pr for pr in matches if pr.get("state") == "open"]
+    if len(matches) != 1:
+        return {}
+    number = matches[0].get("number")
+    if type(number) is not int or number <= 0:
+        return {}
+    return {
+        "pull_request_id": f"{base}#{number}",
+        "pull_request_url": f"https://github.com/{base}/pull/{number}",
+    }
+
+
 def git_layout(cwd):
     # Let Git handle explicit environment overrides and nonstandard repositories.
     if GIT_LAYOUT_OVERRIDES.intersection(os.environ) or any(key.startswith("GIT_CONFIG") for key in os.environ):
@@ -619,6 +687,9 @@ def connect():
         CREATE INDEX IF NOT EXISTS prompt_context_session ON prompt_contexts(agent, session);
         CREATE TABLE IF NOT EXISTS outbox (
             id TEXT PRIMARY KEY, timestamp INTEGER, payload TEXT);
+        CREATE TABLE IF NOT EXISTS github_pr_lookups (
+            agent TEXT, session TEXT, turn TEXT, repository TEXT, branch TEXT, head TEXT,
+            PRIMARY KEY(agent, session, turn));
         CREATE TABLE IF NOT EXISTS git_identity (
             agent TEXT, session TEXT, turn TEXT, at_ns INTEGER, email TEXT NOT NULL,
             PRIMARY KEY(agent, session, turn, at_ns));
@@ -754,6 +825,12 @@ def snapshot(
     db.execute(
         "INSERT OR REPLACE INTO turns VALUES (?,?,?,?,?)", (*key, revision + 1, encoded)
     )
+    github_tags = state.get("github_pr_tags")
+    if github_tags:
+        exported = {**state, "tags": {**state["tags"], **github_tags}}
+        del exported["github_pr_tags"]
+        exported["tag_sources"] = {**state.get("tag_sources", {}), **dict.fromkeys(github_tags, "github")}
+        encoded = json.dumps(exported, sort_keys=True)
     attrs = {"revision": revision + 1, "state": encoded}
     if key[0] == "codex":
         events = db.execute(
@@ -1104,6 +1181,20 @@ def export(service, records, *, token=None, endpoint=None):
         require_ack((directory / "headers.bin").read_bytes(), reply.stdout)
 
 
+def resolve_github_pr(db):
+    job = db.execute(
+        "SELECT agent,session,turn,repository,branch,head FROM github_pr_lookups ORDER BY rowid LIMIT 1"
+    ).fetchone()
+    if not job:
+        return
+    key, (repository, branch, head) = job[:3], job[3:]
+    tags = github_pr_tags(repository, branch, head)
+    with write(db):
+        if tags:
+            snapshot(db, key, changes={"github_pr_tags": tags})
+        db.execute("DELETE FROM github_pr_lookups WHERE agent=? AND session=? AND turn=?", key)
+
+
 def drain(db, *, single=False):
     while rows := db.execute(
         "SELECT id,timestamp,payload FROM outbox ORDER BY rowid LIMIT 64"
@@ -1158,6 +1249,7 @@ def release_lock(lock):
 def run_sender(db, lock):
     while True:
         requests = db.execute("SELECT session,generation FROM recovery_queue").fetchall()
+        resolve_github_pr(db)
         send_batch_if_due(db)
         if requests:
             targets = {session for session, _ in requests}
@@ -1174,6 +1266,7 @@ def run_sender(db, lock):
         # after this check will find the lock available when it kicks the sender.
         with write(db):
             pending = db.execute("SELECT EXISTS(SELECT 1 FROM recovery_queue) OR "
+                                 "EXISTS(SELECT 1 FROM github_pr_lookups) OR "
                                  "(retry_at<=? AND EXISTS(SELECT 1 FROM outbox)) FROM sender",
                                  (time.time(),)).fetchone()[0]
             if not pending:
@@ -1193,6 +1286,7 @@ def launch(db, recover_files=False, *, foreground=False, force=False):
     if force and foreground:
         db.execute("UPDATE sender SET retry_at=0 WHERE id=1")
     runnable = db.execute("SELECT EXISTS(SELECT 1 FROM recovery_queue) OR "
+                          "EXISTS(SELECT 1 FROM github_pr_lookups) OR "
                           "(retry_at<=? AND EXISTS(SELECT 1 FROM outbox)) FROM sender",
                           (time.time(),)).fetchone()[0]
     if not runnable:
@@ -1405,6 +1499,15 @@ def handle(db, name, payload, *, buffered_at=None):
                 inherited = prompt_attribution(db, key, context, changes)
             if event in ("Stop", "SessionEnd"):
                 changes["ended_ns"] = now
+                if facts and facts.get("branch") and facts.get("repository", "").startswith("github.com/"):
+                    prior = db.execute(
+                        "SELECT state FROM turns WHERE agent=? AND session=? AND turn=?", key
+                    ).fetchone()
+                    if not prior or "ended_ns" not in json.loads(prior[0]):
+                        db.execute(
+                            "INSERT OR IGNORE INTO github_pr_lookups VALUES (?,?,?,?,?,?)",
+                            (*key, facts["repository"], facts["branch"], facts.get("head")),
+                        )
             if parent:
                 changes["parent_session"] = parent
             snapshot(

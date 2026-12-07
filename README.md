@@ -71,6 +71,12 @@ credentials inherit its access permissions.
 
 ## What gets recorded
 
+When a turn ends in a github.com checkout, the background sender uses the
+developer's existing `gh` login to look up the PR for that branch. A verified match
+adds `pull_request_id` (`owner/repo#number`) and `pull_request_url` to the turn.
+The lookup requires `gh` on the plugin's PATH with access to the repository.
+GitHub credentials stay with `gh`.
+
 Repository, worktree, branch, and commit attribution use Git. If Git is
 unavailable, setup shows a warning and continues.
 Usage reporting and classifier tags can still work.
