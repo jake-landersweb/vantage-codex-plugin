@@ -74,7 +74,10 @@ class HookTest(unittest.TestCase):
         facts = {"repository": "github.com/fork/core", "branch": "feature", "head": "abc"}
         candidates = [
             {"number": 4, "repo": "fork/core", "ref": "feature", "sha": "old", "state": "closed"},
-            {"number": 7, "repo": "fork/core", "ref": "feature", "sha": "abc", "state": "closed"},
+            {
+                "number": 7, "repo": "fork/core", "ref": "feature", "sha": "abc",
+                "state": "closed", "created_at": "2026-11-04T10:00:00Z",
+            },
             {"number": 9, "repo": "other/core", "ref": "feature", "sha": "abc", "state": "open"},
         ]
         responses = [{"fork": True, "full_name": "fork/core", "parent": "org/core"}, candidates]
@@ -98,6 +101,8 @@ class HookTest(unittest.TestCase):
             "purpose": "development",
             "pull_request_id": "org/core#7",
             "pull_request_url": "https://github.com/org/core/pull/7",
+            "pull_request_provider": "github",
+            "pull_request_opened_at": "2026-11-04T10:00:00Z",
         })
         self.assertNotIn("pull_request_url", self.submit("next"))
         state = json.loads(self.payloads()[-1]["state"])
