@@ -86,10 +86,14 @@ class HookTest(unittest.TestCase):
         ]) as gh:
             handle(self.db, "codex", stop)
             handle(self.db, "codex", {**stop, "hook_event_name": "SessionEnd"})
+            gh.assert_not_called()
+            with patch.object(store, "export") as export, patch.object(store, "recover"):
+                store.send(self.db)
         self.assertEqual(gh.call_count, 2)
         self.assertIn("repos/org/core/pulls", gh.call_args.args[0])
         self.assertIn("head=fork:feature", gh.call_args.args[0])
-        state = json.loads(self.payloads()[-1]["state"])
+        _, rows = export.call_args.args
+        state = json.loads(rows[-1][1]["state"])
         self.assertEqual(state["tags"], {
             "purpose": "development",
             "pull_request_id": "org/core#7",
