@@ -71,8 +71,11 @@ time from GitHub. The lookup requires `gh` on the plugin's PATH with access to
 the repository.
 GitHub credentials stay with `gh`.
 
-Repository, worktree, branch, and commit attribution use Git. If Git is
-unavailable, setup shows a warning and continues.
+Repository, worktree, branch, and commit attribution use Git. The hook also
+records the default ref when available and the ticket ID when the branch name
+contains exactly one distinct ticket ID, such as `VAN-1234`.
+
+If Git is unavailable, setup shows a warning and continues.
 Usage reporting and classifier tags can still work.
 
 Each user prompt opens a turn snapshot. The hook captures Git and developer
