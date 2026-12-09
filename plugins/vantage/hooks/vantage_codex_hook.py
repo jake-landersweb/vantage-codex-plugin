@@ -41,6 +41,7 @@ else:
     import fcntl
 
 GIT_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+TICKET = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]+-[0-9]+(?![A-Za-z0-9])", re.ASCII)
 ORIGIN_HEAD = "refs/remotes/origin/HEAD"
 GIT_LAYOUT_OVERRIDES = {
     "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES",
@@ -375,8 +376,14 @@ def git_observation(db, cwd, salt, *, observe=True):
             db.execute("INSERT OR REPLACE INTO git_worktrees VALUES (?,?)", (key, json.dumps(state)))
 
     facts = dict(facts)
-    if default_ref.startswith("origin/") and facts["branch"]:
-        facts["branch_is_default"] = facts["branch"] == default_ref.removeprefix("origin/")
+    branch = facts["branch"]
+    tickets = set(TICKET.findall(branch))
+    if len(tickets) == 1:
+        facts["ticket"] = tickets.pop()
+    if default_ref.startswith("origin/"):
+        facts["default_ref"] = default_ref
+        if branch:
+            facts["branch_is_default"] = branch == default_ref.removeprefix("origin/")
     if remote:
         facts["repository"] = remote
     return facts, identity

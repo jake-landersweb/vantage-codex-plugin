@@ -382,7 +382,8 @@ class HookTest(unittest.TestCase):
         git(repo, "remote", "add", "origin", "git@example.invalid:test/project.git")
         git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
         git(repo, "commit", "-qm", "initial", "--allow-empty")
-        git(repo, "worktree", "add", "-q", "-b", "emily/feature", tree)
+        branch = "emily/VAN-4536-feature"
+        git(repo, "worktree", "add", "-q", "-b", branch, tree)
         git(repo, "pack-refs", "--all")
         initial = git(tree, "rev-parse", "HEAD")
         p = {"session_id": "s", "turn_id": "t", "cwd": str(tree), "cli_version": "test"}
@@ -404,7 +405,7 @@ class HookTest(unittest.TestCase):
             advanced = git(tree, "rev-parse", "HEAD")
             handle(self.db, "codex", model)
             self.assertEqual([call.args[1] for call in run_git.call_args_list], ["rev-parse"])
-            git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/emily/feature")
+            git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", f"refs/remotes/origin/{branch}")
             handle(self.db, "codex", model)
             git(tree, "checkout", "--detach", "-q", initial)
             handle(self.db, "codex", dict(p, hook_event_name="Stop"))
@@ -412,7 +413,9 @@ class HookTest(unittest.TestCase):
         states = json.loads(self.payloads()[-1]["state"])["git"]
         facts = [state["facts"] for state in states]
         self.assertEqual([fact["head"] for fact in facts], [initial, advanced, advanced, initial])
-        self.assertEqual([fact["branch"] for fact in facts], ["emily/feature"] * 3 + [""])
+        self.assertEqual([fact["branch"] for fact in facts], [branch] * 3 + [""])
+        self.assertEqual([fact.get("ticket") for fact in facts], ["VAN-4536"] * 3 + [None])
+        self.assertEqual([fact["default_ref"] for fact in facts], ["origin/main"] * 2 + [f"origin/{branch}"] * 2)
         self.assertEqual({fact["repository"] for fact in facts}, {"example.invalid/test/project"})
         self.assertIs(facts[1]["branch_is_default"], False)
         self.assertIs(facts[2]["branch_is_default"], True)
