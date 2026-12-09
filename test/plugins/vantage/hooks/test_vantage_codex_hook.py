@@ -1,10 +1,8 @@
-import hashlib
 import importlib.util
 import io
 import json
 import os
 import runpy
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -37,106 +35,48 @@ class VantageCodexHookTest(unittest.TestCase):
         self.state_directory = self.directory / "state"
         self.addCleanup(self.temporary_directory.cleanup)
 
-    def install_cached_classifier(self, codex_home, token=False):
-        vantage = Path(codex_home) / "vantage"
-        vantage.mkdir(parents=True, exist_ok=True)
-        (vantage / "classifier.md").write_text(
-            "# Test classifier\n", encoding="utf-8"
-        )
-        endpoint, ingest_token = "http://127.0.0.1:1", "fixture-token"
-        (vantage / "connection.json").write_text(json.dumps({
-            "token": ingest_token, "endpoint": endpoint, "since_ns": 1,
-        }))
-        binding = hashlib.sha256((endpoint + "\0" + ingest_token).encode()).hexdigest()
-        outbox = vantage / "outbox" / binding
+    def install_test_credential(self, codex_home):
+        endpoint = "http://127.0.0.1:1"
+        path = self.directory / "credentials.json"
+        path.write_text(json.dumps({"personal": {"token": "fixture-token", "endpoint": endpoint,
+                                                "account": "acct", "kind": "personal", "since_ns": 1}}))
+        env = mock.patch.dict(os.environ, VANTAGE_CREDENTIALS_FILE=str(path),
+                              VANTAGE_CODEX_REQUIREMENTS_FILE=str(self.directory / "requirements.toml"))
+        env.start()
+        self.addCleanup(env.stop)
+        binding = HOOK.credentials.outbox_binding(endpoint, "acct")
+        outbox = Path(codex_home) / "vantage" / "outbox" / binding
         outbox.mkdir(parents=True)
         lock = (outbox / "worker.lock").open("a+b")
         self.addCleanup(lock.close)
         self.assertTrue(HOOK.try_lock(lock))
-        if token:
-            (vantage / "classifier_read_token").write_text(
-                "classifier-token", encoding="utf-8"
-            )
 
-    def test_refreshes_classifier_with_etag_and_private_permissions(self):
-        codex_home = self.directory / "codex"
-        self.install_cached_classifier(codex_home, token=True)
-        (codex_home / "vantage" / "classifier.etag").write_text(
-            '"old"', encoding="utf-8"
-        )
+    def test_refreshes_structured_classifier_with_active_ingest_token_and_etag(self):
         response = mock.MagicMock()
         response.__enter__.return_value = response
-        response.read.return_value = json.dumps(
-            {"classifier_markdown": "# Updated classifier\n"}
-        ).encode("utf-8")
+        payload = {"rules": [{"key": "team", "description": "Select team"}],
+                   "commit_message_policy": "tickets_only"}
+        response.read.return_value = json.dumps(payload).encode()
         response.headers = {"ETag": '"new"'}
+        offline = urllib.error.URLError("offline")
+        unchanged = urllib.error.HTTPError("https://api.staging.vantage.sh/plugins/classifier",
+                                          304, "Not modified", {}, None)
         opener = mock.Mock()
-        opener.open.return_value = response
-        env = {
-            "CODEX_HOME": str(codex_home),
-        }
-
-        with mock.patch.object(HOOK.urllib.request, "build_opener", return_value=opener):
-            self.assertTrue(HOOK.refresh_classifier(env, stderr=io.StringIO()))
-
-        request = opener.open.call_args.args[0]
-        self.assertEqual("https://api.vantage.sh/plugins/classifier", request.full_url)
-        self.assertEqual(
-            HOOK.CLASSIFIER_TIMEOUT,
-            opener.open.call_args.kwargs["timeout"],
-        )
-        self.assertEqual("Bearer classifier-token", request.get_header("Authorization"))
-        self.assertEqual('"old"', request.get_header("If-none-match"))
-        classifier = codex_home / "vantage" / "classifier.md"
-        self.assertEqual("# Updated classifier\n", classifier.read_text(encoding="utf-8"))
-        if os.name != "nt":
-            self.assertEqual(0o600, classifier.stat().st_mode & 0o777)
-        self.assertEqual(
-            '"new"',
-            (codex_home / "vantage" / "classifier.etag").read_text(encoding="utf-8"),
-        )
-
-    def test_staging_connection_uses_staging_classifier(self):
-        with mock.patch.object(HOOK, "ENDPOINT", "https://ingest-staging.vantage.sh"):
-            self.assertEqual(
-                "https://api.staging.vantage.sh/plugins/classifier",
-                HOOK.classifier_endpoint({}),
-            )
-            self.assertEqual(
-                "http://127.0.0.1:8765/classifier",
-                HOOK.classifier_endpoint({"VANTAGE_CLASSIFIER_ENDPOINT": "http://127.0.0.1:8765/classifier"}),
-            )
-
-    def test_classifier_tls_and_certificate_errors_keep_the_cache_and_have_separate_counters(self):
-        codex_home = self.directory / "codex"
-        self.install_cached_classifier(codex_home, token=True)
-        connection = codex_home / "vantage" / "connection.json"
-        opener = mock.Mock()
-        tls_error = ssl.SSLError("TLSV1_ALERT_PROTOCOL_VERSION")
-        cert_error = ssl.SSLCertVerificationError("CERTIFICATE_VERIFY_FAILED")
-        errors = [tls_error, urllib.error.URLError(tls_error), cert_error, urllib.error.URLError(cert_error), OSError("offline")]
-        opener.open.side_effect = errors
-        env = {**os.environ, "CODEX_HOME": str(codex_home), "VANTAGE_CODEX_PLUGIN_ROOT": str(ROOT / "plugins/vantage")}
-
-        with mock.patch.object(HOOK, "CONNECTION", connection), \
-                mock.patch.object(HOOK, "STATE"), mock.patch.object(HOOK, "TOKEN"), \
-                mock.patch.object(HOOK, "OPT_IN"), mock.patch.object(HOOK, "ENDPOINT"), \
-                mock.patch.object(HOOK.urllib.request, "build_opener", return_value=opener):
-            HOOK.load_connection()
-            with closing(HOOK.connect()) as db:
-                for _ in errors:
-                    self.assertTrue(HOOK.refresh_classifier(env, stderr=io.StringIO(), db=db))
-
-        self.assertEqual("# Test classifier\n", (codex_home / "vantage" / "classifier.md").read_text(encoding="utf-8"))
-        result = subprocess.run(
-            [*LAUNCHER, "status"],
-            env={**env, "VANTAGE_CODEX_PYTHON": sys.executable},
-            capture_output=True, text=True, check=True,
-        )
-        status = result.stdout.splitlines()
-        self.assertIn(f"python_executable {sys.executable}", status)
-        self.assertIn("classifier_tls_error 2", status)
-        self.assertIn("classifier_cert_error 2", status)
+        opener.open.side_effect = [response, unchanged, offline]
+        with mock.patch.object(HOOK, "STATE", self.state_directory), \
+                mock.patch.object(HOOK, "ENDPOINT", HOOK.credentials.STAGING), \
+                mock.patch.object(HOOK, "TOKEN", "vntg_ti_fixture"), \
+                mock.patch.object(HOOK.urllib.request, "build_opener", return_value=opener), \
+                closing(HOOK.connect()) as db:
+            for _ in range(3):
+                HOOK.refresh_classifier({}, db=db)
+                self.assertEqual(HOOK.classifier_cache(db), payload)
+            self.assertEqual(db.execute("SELECT count FROM diagnostics").fetchall(), [(1,)])
+        first, cached, _ = (call.args[0] for call in opener.open.call_args_list)
+        self.assertEqual(first.full_url, "https://api.staging.vantage.sh/plugins/classifier")
+        self.assertEqual(first.get_header("Authorization"), "Bearer vntg_ti_fixture")
+        self.assertIsNone(first.get_header("If-none-match"))
+        self.assertEqual(cached.get_header("If-none-match"), '"new"')
 
     @unittest.skipUnless(os.name != "nt" and Path("/usr/bin/python3").is_file(), "requires /usr/bin/python3")
     def test_launcher_prefers_homebrew_when_macos_resolves_system_python(self):
@@ -225,7 +165,8 @@ class VantageCodexHookTest(unittest.TestCase):
         environment = os.environ.copy()
         environment.pop("PLUGIN_ROOT", None)
         codex_home = self.directory / "codex"
-        self.install_cached_classifier(codex_home)
+        self.install_test_credential(codex_home)
+        environment.update(os.environ)
         cached = self.cached_hook("installed", "999.0.0", "cached hook")
         (codex_home / "vantage/current").write_text(f"{cached}\n", encoding="utf-8")
         environment.update(
@@ -371,7 +312,8 @@ class VantageCodexHookTest(unittest.TestCase):
 
         environment = os.environ.copy()
         codex_home = self.directory / "codex"
-        self.install_cached_classifier(codex_home)
+        self.install_test_credential(codex_home)
+        environment.update(os.environ)
         environment.update(
             {
                 "CODEX_HOME": str(codex_home),

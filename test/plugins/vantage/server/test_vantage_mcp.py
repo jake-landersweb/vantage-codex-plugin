@@ -143,6 +143,8 @@ class VantageMcpTest(unittest.TestCase):
         self.assertEqual(
             [
                 "connect_vantage_telemetry",
+                "reconnect_vantage_telemetry",
+                "vantage_telemetry_status",
                 "check_vantage_telemetry_setup",
                 "remove_vantage_telemetry",
                 "set_turn_attribution",
@@ -150,23 +152,25 @@ class VantageMcpTest(unittest.TestCase):
             [tool["name"] for tool in tools],
         )
         self.assertFalse(tools[0]["annotations"]["readOnlyHint"])
-        self.assertTrue(tools[1]["annotations"]["readOnlyHint"])
-        self.assertTrue(tools[2]["annotations"]["destructiveHint"])
+        self.assertTrue(tools[2]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools[4]["annotations"]["destructiveHint"])
 
     def test_set_turn_attribution_replaces_and_clears_tags(self):
-        for tags, assignments in [({"ticket": "DEMO-1"}, ["ticket=DEMO-1"]), ({}, [])]:
+        for tags in [{"ticket": "DEMO-1"}, {}]:
             with mock.patch.object(subprocess, "run", return_value=FakeProcess()) as run:
                 result = MODULE.call_tool({"name": "set_turn_attribution", "arguments": {
                     "session_id": "s", "turn_id": "t", "tags": tags,
                 }})
             self.assertFalse(result["isError"])
             self.assertEqual(run.call_args.args[0][3:], [
-                "tag", "codex", "s", "t", "--source", "inferred", "--replace", *assignments,
+                "tag", "codex", "s", "t", "--source", "inferred", "--model-tags", json.dumps(tags),
             ])
 
     def test_mcp_uses_the_same_installed_hook_that_created_the_turn(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
-            os.environ, CODEX_HOME=tmp, VANTAGE_CODEX_PLUGIN_ROOT=""
+            os.environ, CODEX_HOME=tmp, VANTAGE_CODEX_PLUGIN_ROOT="",
+            VANTAGE_CREDENTIALS_FILE=str(pathlib.Path(tmp) / "credentials.json"),
+            VANTAGE_CODEX_REQUIREMENTS_FILE=str(pathlib.Path(tmp) / "requirements.toml")
         ):
             home = pathlib.Path(tmp)
             vantage = home / "vantage"
@@ -182,17 +186,19 @@ class VantageMcpTest(unittest.TestCase):
             writer = "vantage_codex_hook.py"
             (older / "hooks" / writer).write_text("raise SystemExit('stale hook')\n")
             shutil.copyfile(plugin_hooks / writer, newer / "hooks" / writer)
+            shutil.copyfile(plugin_hooks / "credentials.py", newer / "hooks" / "credentials.py")
             candidates = [(root / "hooks" / writer).resolve() for root in (newer, older)]
             (vantage / "current").write_text(
                 "".join(f"{candidate}\n" for candidate in candidates), encoding="utf-8",
             )
             endpoint, token = "http://127.0.0.1:1", "fixture-token"
-            binding = hashlib.sha256((endpoint + "\0" + token).encode()).hexdigest()
+            binding = hashlib.sha256((endpoint + "\0acct").encode()).hexdigest()
             outbox = vantage / "outbox" / binding
             outbox.mkdir(parents=True)
-            (vantage / "connection.json").write_text(json.dumps({
-                "endpoint": endpoint, "token": token, "since_ns": 1,
-            }))
+            credential = home / "credentials.json"
+            credential.write_text(json.dumps({"personal": {
+                "endpoint": endpoint, "token": token, "since_ns": 1, "account": "acct", "kind": "personal",
+            }}))
             # Keep the test offline while exercising the same hook and writer as the server.
             with (outbox / "worker.lock").open("a+b") as lock, mock.patch.object(MODULE, "PLUGIN_ROOT", older):
                 self.assertTrue(try_lock(lock))
@@ -212,13 +218,19 @@ class VantageMcpTest(unittest.TestCase):
                         self.assertEqual(json.loads(rows[0][0])["tags"], tags)
                     else:
                         self.assertIn("could not find that turn", result["content"][0]["text"])
-                (vantage / "connection.json").unlink()
+                for invalid, message in [({"Team": "a"}, "lowercase"), ({"team": "é" * 129}, "256 UTF-8"),
+                                         ({"team": "a@b"}, "cannot contain @"), ({"team": 1}, "string values"),
+                                         ({f"key{i}": "a" for i in range(33)}, "32 tags")]:
+                    result = MODULE.set_turn_attribution({"session_id": "s", "turn_id": "t", "tags": invalid})
+                    self.assertTrue(result["isError"])
+                    self.assertIn(message, result["content"][0]["text"])
+                credential.unlink()
                 result = MODULE.set_turn_attribution({"session_id": "s", "turn_id": "t", "tags": {}})
                 self.assertTrue(result["isError"])
                 self.assertIn("Set up Vantage telemetry", result["content"][0]["text"])
                 with closing(sqlite3.connect(outbox / "state.sqlite")) as db:
                     versions = {
-                        json.loads(payload)["vantage.plugin.version"]
+                        json.loads(payload)["vntg.meta.plugin_version"]
                         for (payload,) in db.execute("SELECT payload FROM outbox")
                     }
                 self.assertEqual(versions, {"0.5.1"})
@@ -236,8 +248,7 @@ class VantageMcpTest(unittest.TestCase):
 
     def test_set_turn_attribution_rejects_invalid_arguments_before_writing(self):
         valid = {"session_id": "s", "turn_id": "t", "tags": {}}
-        for invalid in [{"session_id": "--help"}, {"tags": {"x=y": "a"}}, {"tags": {"x": 2}},
-                        {"tags": {"x": "two\nlines"}}, {"binding": "another"}]:
+        for invalid in [{"session_id": "--help"}, {"binding": "another"}]:
             with self.subTest(invalid=invalid), mock.patch.object(subprocess, "run") as run:
                 with self.assertRaises(ValueError):
                     MODULE.set_turn_attribution(dict(valid, **invalid))
@@ -573,12 +584,12 @@ class RequirementOutcomeTest(unittest.TestCase):
         completed = subprocess.CompletedProcess(
             ["setup"], 6, stdout="",
             stderr="Vantage telemetry setup needs a few things first:\n"
-                   "requirement:curl_http2 anything\nrequirement:bogus Bearer secret-token\n",
+                   "requirement:curl_missing anything\nrequirement:bogus Bearer secret-token\n",
         )
         outcome = MODULE.outcome_from_completed("connect", completed)
         self.assertEqual("missing_requirements", outcome.status)
         self.assertTrue(outcome.is_error)
-        self.assertIn("HTTP/2", outcome.message)
+        self.assertIn("Install curl", outcome.message)
         self.assertNotIn("secret-token", outcome.message)
         self.assertNotIn("bogus", outcome.message)
 
@@ -605,7 +616,7 @@ class RequirementOutcomeTest(unittest.TestCase):
         self.assertEqual("missing_requirements", preflight.status)
         self.assertEqual("error", request_failure.status)
         self.assertTrue(request_failure.is_error)
-        self.assertIn("lacks TLS 1.3", request_failure.message)
+        self.assertIn("supports TLS 1.2", request_failure.message)
         self.assertIn(request_failure.message, preflight.message)
         self.assertNotIn("untrusted detail", request_failure.message)
 
@@ -618,7 +629,7 @@ class RequirementOutcomeTest(unittest.TestCase):
         self.assertTrue(outcome.is_error)
         self.assertIn("Install Certificates.command", outcome.message)
         self.assertIn("SSL_CERT_FILE", outcome.message)
-        self.assertNotIn("lacks TLS 1.3", outcome.message)
+        self.assertNotIn("supports TLS 1.2", outcome.message)
         self.assertNotIn("untrusted detail", outcome.message)
 
     def test_git_warning_is_returned_with_success_using_fixed_text(self):
@@ -667,7 +678,7 @@ class PythonSelectionTest(unittest.TestCase):
             )
             capable.chmod(0o700)
             with mock.patch.dict(os.environ, VANTAGE_CODEX_PYTHON=""), \
-                    mock.patch.object(MODULE.ssl, "HAS_TLSv1_3", False), \
+                    mock.patch.object(MODULE.ssl, "HAS_TLSv1_2", False), \
                     mock.patch.object(MODULE, "serve") as serve, \
                     mock.patch.object(MODULE.subprocess, "call", return_value=8) as relaunch:
                 with mock.patch.object(MODULE, "MAC_PYTHON_CANDIDATES", (str(current), str(rejected))):
@@ -686,7 +697,7 @@ class PythonSelectionTest(unittest.TestCase):
 
     def test_mcp_skips_probes_when_python_is_explicit(self):
         explicit = str(pathlib.Path(sys.executable).with_name("explicit-python"))
-        with mock.patch.object(MODULE.ssl, "HAS_TLSv1_3", False), \
+        with mock.patch.object(MODULE.ssl, "HAS_TLSv1_2", False), \
                 mock.patch.object(MODULE, "find_tls_python") as probe, \
                 mock.patch.object(MODULE.subprocess, "call", return_value=0) as relaunch, \
                 mock.patch.object(MODULE, "serve") as serve:

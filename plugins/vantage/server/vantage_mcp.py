@@ -35,13 +35,12 @@ MAC_PYTHON_CANDIDATES = (
 REQUIREMENT_MESSAGES = {
     "python_version": "Install Python 3.9 or newer (or set VANTAGE_CODEX_PYTHON to one).",
     "python_tls": (
-        "Your Python can't connect securely to Vantage (it lacks TLS 1.3). "
+        "Your Python can't negotiate a supported TLS version with Vantage. "
         "Install Python from Homebrew (`brew install python`) or python.org, "
-        "or set VANTAGE_CODEX_PYTHON to one that supports TLS 1.3."
+        "or set VANTAGE_CODEX_PYTHON to one that supports TLS 1.2."
     ),
     "sqlite": "Install a Python 3 build that includes the sqlite3 module.",
-    "curl_missing": "Install an HTTP/2-enabled curl or set VANTAGE_CODEX_CURL to its full path.",
-    "curl_http2": "Install an HTTP/2-enabled curl and set VANTAGE_CODEX_CURL to its full path if needed.",
+    "curl_missing": "Install curl or set VANTAGE_CODEX_CURL to its full path.",
 }
 WARNING_MESSAGES = {
     "git_attribution": (
@@ -84,8 +83,8 @@ _LAST_SETUP_OUTCOME = None
 
 def configuration_command(action):
     command = [sys.executable, str(SETUP_SCRIPT)]
-    if action == "remove":
-        command.append("--remove")
+    if action in {"remove", "sign-in", "delivery-status"}:
+        command.append("--" + ("status" if action == "delivery-status" else action))
     return command
 
 
@@ -124,7 +123,7 @@ def outcome_from_completed(action, completed):
         return SetupOutcome(
             "missing_requirements",
             "Vantage telemetry can't be set up until these are installed: %s "
-            "Then run setup again." % (steps or "- Check that Python 3.9+ is installed with SQLite and TLS 1.3 support."),
+            "Then run setup again." % (steps or "- Check that Python 3.9+ is installed with SQLite and TLS 1.2 support."),
             False,
             True,
         )
@@ -199,7 +198,7 @@ def check_configuration(wait_seconds=MAX_STATUS_WAIT_SECONDS):
     return _LAST_SETUP_OUTCOME
 
 
-def start_configuration():
+def start_configuration(action="connect"):
     global _ACTIVE_SETUP, _LAST_SETUP_OUTCOME
 
     if _ACTIVE_SETUP is not None:
@@ -211,7 +210,7 @@ def start_configuration():
     _LAST_SETUP_OUTCOME = None
     try:
         _ACTIVE_SETUP = subprocess.Popen(
-            configuration_command("connect"),
+            configuration_command(action),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -225,8 +224,7 @@ def start_configuration():
         )
 
     return pending_outcome(
-        "Vantage sign-in is opening in your default browser. Complete sign-in there, "
-        "then check setup status."
+        "Vantage setup is running. Complete browser sign-in if prompted, then check setup status."
     )
 
 
@@ -272,6 +270,8 @@ def remove_configuration():
 def run_tool_action(action, wait_seconds=MAX_STATUS_WAIT_SECONDS):
     if action == "start":
         return start_configuration()
+    if action == "sign-in":
+        return start_configuration("sign-in")
     if action == "status":
         return check_configuration(wait_seconds=wait_seconds)
     if action == "remove":
@@ -317,7 +317,7 @@ def tool_definitions():
             "name": "connect_vantage_telemetry",
             "title": "Connect Vantage telemetry",
             "description": (
-                "Start Vantage sign-in in the default browser and return immediately. "
+                "Use the shared or managed Vantage credential, or start browser sign-in when needed. "
                 "Use check_vantage_telemetry_setup until setup finishes. Credentials and "
                 "authorization URLs are never returned."
             ),
@@ -329,6 +329,21 @@ def tool_definitions():
                 "idempotentHint": False,
                 "openWorldHint": True,
             },
+        },
+        {
+            "name": "reconnect_vantage_telemetry",
+            "title": "Sign in to Vantage again",
+            "description": "Replace the shared personal credential using browser sign-in. Check setup status for the result.",
+            "inputSchema": empty_input,
+            "outputSchema": output,
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
+        },
+        {
+            "name": "vantage_telemetry_status",
+            "title": "Vantage telemetry status",
+            "description": "Show the account, credential mode, queue, recent delivery status, and export diagnostics.",
+            "inputSchema": empty_input,
+            "annotations": {"readOnlyHint": True, "openWorldHint": False},
         },
         {
             "name": "check_vantage_telemetry_setup",
@@ -403,19 +418,10 @@ def set_turn_attribution(arguments):
     if not all(isinstance(i, str) and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.:/-]{0,179}", i) for i in ids):
         raise ValueError("invalid session or turn identifier")
     tags = arguments["tags"]
-    if not isinstance(tags, dict) or len(tags) > 32:
-        raise ValueError("tags must be an object with at most 32 dimensions")
-    assignments = []
-    for key, value in tags.items():
-        if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", key) or not isinstance(value, str):
-            raise ValueError("invalid classifier dimension")
-        if not 1 <= len(value) <= 512 or any(ord(c) < 32 or ord(c) == 127 for c in value):
-            raise ValueError("invalid classifier value")
-        assignments.append(f"{key}={value}")
     codex_home = pathlib.Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
     launcher = codex_home / "vantage" / "hooks" / "run_vantage_codex_hook.py"
-    command = [sys.executable, "-I", str(launcher),
-               "tag", "codex", *ids, "--source", "inferred", "--replace", *assignments]
+    command = [sys.executable, "-I", str(launcher), "tag", "codex", *ids,
+               "--source", "inferred", "--model-tags", json.dumps(tags)]
     try:
         completed = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
         saved = completed.returncode == 0
@@ -431,6 +437,10 @@ def set_turn_attribution(arguments):
         message = "Turn attribution saved."
     elif last_error == b"unknown turn" or last_error.endswith(b": error: unknown turn"):
         message = "Vantage could not find that turn. Use the session and turn IDs from the current Vantage hook."
+    elif b": error: invalid tags: " in last_error:
+        message = last_error.split(b": error: invalid tags: ", 1)[1].decode("utf-8", "replace")
+    elif last_error.endswith(b": error: tags must be an object with string values"):
+        message = "tags must be an object with string values"
     elif last_error == b"timeout":
         message = "Saving turn attribution timed out."
     elif last_error in {b"Run Vantage telemetry setup first.", b"Vantage attribution hook is not installed."} or not launcher.is_file():
@@ -449,8 +459,20 @@ def call_tool(params, runner=run_tool_action):
         raise ValueError("tool arguments must be an object")
     if name == "set_turn_attribution":
         return set_turn_attribution(arguments)
+    if name == "vantage_telemetry_status":
+        if arguments:
+            raise ValueError("status does not accept arguments")
+        try:
+            completed = subprocess.run(configuration_command("delivery-status"), capture_output=True,
+                                       text=True, timeout=10, check=False)
+            message = (completed.stdout if not completed.returncode else completed.stderr).strip()
+            return {"content": [{"type": "text", "text": message}], "isError": bool(completed.returncode)}
+        except (OSError, subprocess.TimeoutExpired):
+            return {"content": [{"type": "text", "text": "Could not read Vantage telemetry status."}],
+                    "isError": True}
     actions = {
         "connect_vantage_telemetry": "start",
+        "reconnect_vantage_telemetry": "sign-in",
         "check_vantage_telemetry_setup": "status",
         "remove_vantage_telemetry": "remove",
     }
@@ -594,7 +616,7 @@ def serve(input_stream=None, output_stream=None, runner=run_tool_action):
 
 
 def find_tls_python(current_python):
-    probe = "import ssl,sys,sqlite3; sys.exit(0 if sys.version_info>=(3,9) and ssl.HAS_TLSv1_3 else 1)"
+    probe = "import ssl,sys,sqlite3; sys.exit(0 if sys.version_info>=(3,9) and ssl.HAS_TLSv1_2 else 1)"
     for candidate in MAC_PYTHON_CANDIDATES:
         if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
             continue
@@ -614,7 +636,7 @@ def find_tls_python(current_python):
 def main():
     python_path = os.environ.get("VANTAGE_CODEX_PYTHON")
     current_python = os.path.realpath(sys.executable)
-    if not python_path and not ssl.HAS_TLSv1_3:
+    if not python_path and not ssl.HAS_TLSv1_2:
         python_path = find_tls_python(current_python)
     if python_path and os.path.realpath(python_path) != current_python:
         command = [python_path, "-I", str(pathlib.Path(__file__).resolve())]

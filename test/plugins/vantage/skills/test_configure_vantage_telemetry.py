@@ -42,6 +42,13 @@ class Response:
 
 class ConfigureVantageTelemetryTest(unittest.TestCase):
     def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name)
+        env = mock.patch.dict(os.environ, VANTAGE_CREDENTIALS_FILE=str(self.root / "credentials.json"),
+                              VANTAGE_CODEX_REQUIREMENTS_FILE=str(self.root / "requirements.toml"))
+        env.start()
+        self.addCleanup(env.stop)
         # Setup tests should not depend on the machine's curl or Python build.
         patcher = mock.patch.object(MODULE, "requirement_problems", return_value=[])
         patcher.start()
@@ -52,8 +59,8 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
 
     def test_tls_request_failure_reports_actionable_guidance(self):
         errors = [
-            ("TLSV1_ALERT_PROTOCOL_VERSION", ssl.SSLError, MODULE.TLS_ERROR_EXIT, "lacks TLS 1.3"),
-            ("UNSUPPORTED_PROTOCOL", ssl.SSLError, MODULE.TLS_ERROR_EXIT, "lacks TLS 1.3"),
+            ("TLSV1_ALERT_PROTOCOL_VERSION", ssl.SSLError, MODULE.TLS_ERROR_EXIT, "supports TLS 1.2"),
+            ("UNSUPPORTED_PROTOCOL", ssl.SSLError, MODULE.TLS_ERROR_EXIT, "supports TLS 1.2"),
             ("CERTIFICATE_VERIFY_FAILED", ssl.SSLCertVerificationError, MODULE.CERTIFICATE_ERROR_EXIT, "SSL_CERT_FILE"),
             ("SSLV3_ALERT_HANDSHAKE_FAILURE", ssl.SSLError, 2, "Could not complete Vantage setup"),
         ]
@@ -68,20 +75,19 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
                         self.assert_setup_request_failure(failed_request, error, exit_code, message)
 
     def assert_setup_request_failure(self, failed_request, error, exit_code, message):
-        responses = [error]
-        if failed_request == "ingest":
-            responses.insert(0, Response(200, self.setup_payload()))
+        claim = error if failed_request == "claim" else Response(200, self.setup_payload())
         with tempfile.TemporaryDirectory() as codex_home, \
                 mock.patch.dict(os.environ, CODEX_HOME=codex_home), \
                 mock.patch.object(sys, "argv", ["setup"]), \
                 mock.patch.object(MODULE, "browser_sign_in", return_value=("verifier", time.time() + 60)), \
-                mock.patch.object(MODULE.urllib.request, "urlopen", side_effect=responses), \
+                mock.patch.object(MODULE.urllib.request, "urlopen", side_effect=[claim]), \
+                mock.patch.object(MODULE.credentials, "authorized_request", side_effect=error), \
                 contextlib.redirect_stderr(io.StringIO()) as stderr:
             self.assertEqual(exit_code, MODULE.main())
             self.assertFalse((pathlib.Path(codex_home) / "config.toml").exists())
         self.assertIn(message, stderr.getvalue())
         if exit_code != MODULE.TLS_ERROR_EXIT:
-            self.assertNotIn("lacks TLS 1.3", stderr.getvalue())
+            self.assertNotIn("supports TLS 1.2", stderr.getvalue())
 
     def test_normal_home_installs_one_hook_and_shared_production_connection(self):
         profile_variable = "USERPROFILE" if os.name == "nt" else "HOME"
@@ -90,62 +96,46 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
             with mock.patch.object(MODULE, "requirement_warnings", return_value=["git_attribution"]), \
                     contextlib.redirect_stderr(stderr), \
                     mock.patch.object(MODULE, "browser_sign_in", return_value=("verifier", 1)), mock.patch.object(
-                MODULE, "wait_for_setup_credentials", return_value=self.setup_credentials()
-            ), mock.patch.object(MODULE, "verify_ingest_token"):
+                MODULE, "wait_for_setup_credentials", return_value="new-token"
+            ), mock.patch.object(MODULE.credentials, "validate", side_effect=self.validate_fixture), mock.patch.object(MODULE.credentials, "revoke"):
                 self.assertEqual(MODULE.main(), 0)
             self.assertIn("warning:git_attribution", stderr.getvalue())
             root = pathlib.Path(home) / ".codex"
             config = (root / "config.toml").read_text()
-            connection = root / "vantage/connection.json"
-            settings = json.loads(connection.read_text())
+            connection = MODULE.credentials.credentials_path()
+            settings = json.loads(connection.read_text())["personal"]
             self.assertEqual("https://ingest.vantage.sh", settings["endpoint"])
             self.assertIn('environment = "production"', config)
             self.assertIn(settings["endpoint"] + "/v1/logs", config)
             self.assertIn("Bearer " + settings["token"], config)
             if os.name != "nt":
                 self.assertEqual(0o600, connection.stat().st_mode & 0o777)
-            self.assertEqual(MODULE.main(), 0)
-            self.assertEqual(settings, json.loads(connection.read_text()))
+            with mock.patch.object(MODULE.credentials, "validate", side_effect=self.validate_fixture):
+                self.assertEqual(MODULE.main(), 0)
+            self.assertEqual(settings, json.loads(connection.read_text())["personal"])
             self.assertEqual(set(MODULE.HOOK_EVENTS), set(MODULE.load_user_hooks()["hooks"]))
-            with mock.patch.object(sys, "argv", ["setup", "--remove"]):
+            with mock.patch.object(sys, "argv", ["setup", "--remove"]), mock.patch.object(MODULE.credentials, "revoke"):
                 self.assertEqual(MODULE.main(), 0)
             self.assertFalse(connection.exists())
             self.assertNotIn("exporter =", (root / "config.toml").read_text())
 
-    def setup_payload(self, ingest_token="secret-token"):
-        return {
-            "plaintext_token": ingest_token,
-            "classifier_read_token": "classifier-token",
-            "classifier_markdown": "# Current classifier\n",
-        }
+    def setup_payload(self, ingest_token="vntg_ti_fixture"):
+        return {"plaintext_token": ingest_token}
 
-    def setup_credentials(self, ingest_token="new-token"):
-        return {
-            "ingest_token": ingest_token,
-            "classifier": {
-                "token": "classifier-token",
-                "markdown": b"# Current classifier\n",
-            },
-        }
+    def validate_fixture(self, connection, user_agent):
+        token = connection["token"]
+        return {**connection, "endpoint": MODULE.credentials.normalize_endpoint(connection["endpoint"]),
+                "kind": "organization" if token.startswith("org") else "personal",
+                "account": "acct-other" if token.endswith("-other") else "acct"}
 
     def authorization_expires_at(self):
         return int(MODULE.time.time()) + MODULE.AUTHORIZATION_TIMEOUT
 
-    def run_main(self, config="", configured_assets=False):
+    def run_main(self, config=""):
         with tempfile.TemporaryDirectory() as codex_home:
             path = pathlib.Path(codex_home) / "config.toml"
             if config:
                 path.write_text(config, encoding="utf-8")
-            if configured_assets:
-                vantage = pathlib.Path(codex_home) / "vantage"
-                vantage.mkdir()
-                (vantage / "classifier_read_token").write_text(
-                    "classifier-token", encoding="utf-8"
-                )
-                (vantage / "classifier.md").write_text(
-                    "# Current classifier\n", encoding="utf-8"
-                )
-
             stdout = io.StringIO()
             stderr = io.StringIO()
             with mock.patch.dict(os.environ, {"CODEX_HOME": codex_home}):
@@ -213,9 +203,7 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
                     "v" * 64, authorization_expires_at
                 )
 
-        self.assertEqual("secret-token", credentials["ingest_token"])
-        self.assertEqual("classifier-token", credentials["classifier"]["token"])
-        self.assertEqual(b"# Current classifier\n", credentials["classifier"]["markdown"])
+        self.assertEqual("vntg_ti_fixture", credentials)
         sleep.assert_called_once_with(MODULE.POLL_INTERVAL)
         request = urlopen.call_args_list[0].args[0]
         request_payload = json.loads(request.data)
@@ -223,17 +211,18 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
         self.assertEqual(MODULE.USER_AGENT, request.get_header("User-agent"))
 
     def test_verifies_ingest_token_with_the_plugin_user_agent(self):
-        with mock.patch.object(
-            MODULE.urllib.request,
-            "urlopen",
-            return_value=Response(200, {}),
-        ) as urlopen:
-            with mock.patch.object(MODULE, "verify_attribution_transport") as grpc:
-                MODULE.verify_ingest_token("secret-token")
-                grpc.assert_called_once_with("secret-token")
-
-        request = urlopen.call_args.args[0]
+        opener = mock.Mock()
+        opener.open.return_value = Response(200, {
+            "ok": True, "account": "account-1", "kind": "personal", "enabled_tools": ["codex"],
+        })
+        with mock.patch.object(MODULE.urllib.request, "build_opener", return_value=opener):
+            result = MODULE.verify_ingest_token("vntg_ti_fixture")
+        request = opener.open.call_args.args[0]
         self.assertEqual(MODULE.USER_AGENT, request.get_header("User-agent"))
+        self.assertEqual(request.get_header("Authorization"), "Bearer vntg_ti_fixture")
+        self.assertEqual(request.get_method(), "GET")
+        self.assertTrue(request.full_url.endswith("/v1/token/validate"))
+        self.assertEqual((result["account"], result["kind"]), ("account-1", "personal"))
 
     def test_backs_off_while_authorization_is_pending(self):
         responses = [
@@ -249,7 +238,7 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
                     "v" * 64, self.authorization_expires_at()
                 )
 
-        self.assertEqual("secret-token", credentials["ingest_token"])
+        self.assertEqual("vntg_ti_fixture", credentials)
         self.assertEqual(
             [mock.call(2), mock.call(4), mock.call(8)],
             sleep.call_args_list,
@@ -271,10 +260,10 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
                     "v" * 64, self.authorization_expires_at()
                 )
 
-        self.assertEqual("secret-token", credentials["ingest_token"])
+        self.assertEqual("vntg_ti_fixture", credentials)
         sleep.assert_called_once_with(MODULE.POLL_INTERVAL)
 
-    def test_retries_classifier_issuance_failure_with_backoff(self):
+    def test_retries_service_unavailable_claim_with_backoff(self):
         unavailable = MODULE.urllib.error.HTTPError(
             MODULE.CLAIM_ENDPOINT,
             503,
@@ -290,68 +279,68 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
                     "v" * 64, self.authorization_expires_at()
                 )
 
-        self.assertEqual("secret-token", credentials["ingest_token"])
+        self.assertEqual("vntg_ti_fixture", credentials)
         sleep.assert_called_once_with(MODULE.POLL_INTERVAL)
 
-    def test_default_command_stops_when_plugin_configuration_exists(self):
-        config = "[otel]\n%s\n" % "\n".join(MODULE.managed_block("existing-token", True))
+    def test_managed_credential_precedence_and_shared_personal_reuse(self):
+        shared = MODULE.credentials.credentials_path()
+        requirements = MODULE.credentials.managed_path()
+        for managed_token, active in [("org-token", "personal-token"), ("org-token-other", "org-token-other")]:
+            with self.subTest(active=active):
+                requirements.write_text("[otel]\n" + MODULE.managed_block({
+                    "token": managed_token, "endpoint": MODULE.credentials.PRODUCTION,
+                }, True)[2] + "\n")
+                MODULE.credentials.write_json(shared, {"personal": {
+                    "token": "personal-token", "kind": "personal", "account": "acct",
+                    "endpoint": "https://INGEST.vantage.sh:443/v1/logs/", "since_ns": 1,
+                }})
+                with mock.patch.object(MODULE, "browser_sign_in") as sign_in, mock.patch.object(
+                    MODULE.credentials, "validate", side_effect=self.validate_fixture
+                ):
+                    result, _, _, config = self.run_main()
+                self.assertEqual(0, result)
+                self.assertIn(f"Bearer {active}", config)
+                sign_in.assert_not_called()
 
-        with mock.patch.object(MODULE, "browser_sign_in") as browser_sign_in:
-            status, stdout, stderr, result = self.run_main(config, configured_assets=True)
+    def test_rotation_preserves_same_account_state_and_removal_flushes_before_revoke(self):
+        state = self.root / "codex"
+        state.mkdir()
+        connection = {"token": "old-token", "kind": "personal", "account": "acct",
+                      "endpoint": MODULE.credentials.PRODUCTION, "since_ns": 123}
+        shared = MODULE.credentials.credentials_path()
+        MODULE.credentials.write_json(shared, {"personal": connection})
+        outbox = state / "vantage" / "outbox"
+        outbox.mkdir(parents=True)
+        marker = outbox / "queued"
+        marker.touch()
+        actions = []
 
-        self.assertEqual(0, status)
-        self.assertIn("already configured", stdout)
-        self.assertIn("Next steps:", stdout)
-        self.assertEqual("", stderr)
-        self.assertEqual(config, result)
-        browser_sign_in.assert_not_called()
+        def flushed(credential):
+            self.assertTrue(marker.exists())
+            actions.append(("flush", credential["token"]))
 
-    def test_configured_telemetry_requires_classifier_files(self):
-        config = "[otel]\n%s\n" % "\n".join(MODULE.managed_block("existing-token", True))
+        def revoked(credential, _user_agent):
+            if credential["token"] == "new-token":
+                self.assertFalse(outbox.exists())
+            actions.append(("revoke", credential["token"]))
 
-        status, stdout, stderr, result = self.run_main(config)
-
-        self.assertEqual(2, status)
-        self.assertEqual("", stdout)
-        self.assertIn("classifier files are missing", stderr)
-        self.assertEqual(config, result)
-
-    def test_managed_staging_connection_reauthorizes_for_production(self):
-        with mock.patch.object(MODULE, "INGEST_ENDPOINT", MODULE.STAGING_INGEST_ENDPOINT):
-            config = "[otel]\n%s\n" % "\n".join(MODULE.managed_block("staging-token", True))
-        self.assertIn('environment = "staging"', config)
-
-        with mock.patch.object(
+        with mock.patch.dict(os.environ, CODEX_HOME=str(state)), mock.patch.object(
             MODULE, "browser_sign_in", return_value=("verifier", self.authorization_expires_at())
-        ) as browser_sign_in, mock.patch.object(
-            MODULE, "wait_for_setup_credentials", return_value=self.setup_credentials()
-        ), mock.patch.object(MODULE, "verify_ingest_token") as verify, mock.patch.object(
-            MODULE, "save_connection", wraps=MODULE.save_connection
-        ) as save_connection:
-            status, _, stderr, result = self.run_main(config, configured_assets=True)
+        ), mock.patch.object(MODULE, "wait_for_setup_credentials", return_value="new-token"), mock.patch.object(
+            MODULE.credentials, "validate", side_effect=self.validate_fixture
+        ), mock.patch.object(MODULE, "flush_once", side_effect=flushed), mock.patch.object(
+            MODULE.credentials, "revoke", side_effect=revoked
+        ), contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(sys, "argv", ["setup", "--sign-in"]):
+                self.assertEqual(0, MODULE.main())
+            self.assertTrue(marker.exists())
+            self.assertEqual(123, MODULE.credentials.read_json(shared)["personal"]["since_ns"])
+            with mock.patch.object(sys, "argv", ["setup", "--remove"]):
+                self.assertEqual(0, MODULE.main())
 
-        self.assertEqual(0, status)
-        self.assertEqual("", stderr)
-        browser_sign_in.assert_called_once()
-        verify.assert_called_once_with("new-token")
-        save_connection.assert_called_once_with("new-token")
-        self.assertIn('environment = "production"', result)
-        self.assertIn("https://ingest.vantage.sh/v1/logs", result)
-        self.assertIn("Bearer new-token", result)
-        self.assertNotIn("staging-token", result)
-
-    def test_saves_classifier_credential_and_markdown_privately(self):
-        with tempfile.TemporaryDirectory() as codex_home:
-            with mock.patch.dict(os.environ, {"CODEX_HOME": codex_home}):
-                MODULE.save_classifier(self.setup_credentials()["classifier"])
-                token_path = MODULE.classifier_token_path()
-                markdown_path = MODULE.classifier_markdown_path()
-
-            self.assertEqual("classifier-token", token_path.read_text(encoding="utf-8"))
-            self.assertEqual("# Current classifier\n", markdown_path.read_text(encoding="utf-8"))
-            if os.name != "nt":
-                self.assertEqual(0o600, token_path.stat().st_mode & 0o777)
-                self.assertEqual(0o600, markdown_path.stat().st_mode & 0o777)
+        self.assertFalse(shared.exists())
+        self.assertEqual(actions, [("flush", "old-token"), ("revoke", "old-token"),
+                                   ("flush", "new-token"), ("revoke", "new-token")])
 
     def test_default_command_refreshes_an_existing_vantage_exporter(self):
         config = """[otel]
@@ -371,13 +360,13 @@ trace_exporter = "none"
             with mock.patch.object(
                 MODULE,
                 "wait_for_setup_credentials",
-                return_value=self.setup_credentials(),
+                return_value="new-token",
             ):
-                with mock.patch.object(MODULE, "verify_ingest_token"):
+                with mock.patch.object(MODULE.credentials, "validate", side_effect=self.validate_fixture):
                     status, stdout, stderr, result = self.run_main(config)
 
         self.assertEqual(0, status)
-        self.assertIn("Refreshed Vantage telemetry", stdout)
+        self.assertIn("Configured Vantage telemetry", stdout)
         self.assertIn("Next steps:", stdout)
         self.assertEqual("", stderr)
         self.assertIn('authorization = "Bearer new-token"', result)
@@ -400,9 +389,9 @@ trace_exporter = "none"
             with mock.patch.object(
                 MODULE,
                 "wait_for_setup_credentials",
-                return_value=self.setup_credentials(),
+                return_value="new-token",
             ):
-                with mock.patch.object(MODULE, "verify_ingest_token"):
+                with mock.patch.object(MODULE.credentials, "validate", side_effect=self.validate_fixture):
                     status, stdout, stderr, result = self.run_main()
 
         self.assertEqual(0, status)
@@ -422,8 +411,7 @@ exporter = { otlp-http = { endpoint = "https://example.com/v1/logs" } }
 
         self.assertEqual(3, status)
         self.assertEqual("", stdout)
-        self.assertIn("No changes were made", stderr)
-        self.assertIn("run this command again", stderr)
+        self.assertIn("conflict with Vantage setup", stderr)
         self.assertEqual(config, result)
         browser_sign_in.assert_not_called()
 
@@ -583,9 +571,7 @@ exporter = { otlp-http = { endpoint = "https://ingest-staging.vantage.sh/v1/logs
                         status = MODULE.main()
 
             self.assertEqual(0, status)
-            self.assertIn("Removed Vantage hooks", stdout.getvalue())
-            self.assertIn("telemetry settings were left unchanged", stdout.getvalue())
-            self.assertNotIn("No changes were made", stdout.getvalue())
+            self.assertIn("Removed Vantage telemetry", stdout.getvalue())
             self.assertEqual("", stderr.getvalue())
             self.assertEqual(config, config_path.read_text(encoding="utf-8"))
             self.assertFalse(hooks_path.exists())
@@ -605,26 +591,19 @@ exporter = { otlp-http = { endpoint = "https://ingest-staging.vantage.sh/v1/logs
 
 class RequirementChecksTest(unittest.TestCase):
     def setUp(self):
-        patcher = mock.patch.object(ssl, "HAS_TLSv1_3", True)
+        patcher = mock.patch.object(ssl, "HAS_TLSv1_2", True)
         patcher.start()
         self.addCleanup(patcher.stop)
-
-    @staticmethod
-    def curl_version(features):
-        completed = mock.Mock(stdout="curl 8.5.0\nProtocols: http https\nFeatures: %s\n" % features)
-        return mock.Mock(return_value=completed)
 
     def test_ready_machine_has_no_problems(self):
         problems = MODULE.requirement_problems(
             version=(3, 11), os_name="posix", which=lambda _: "/usr/bin/curl",
-            run=self.curl_version("alt-svc HTTP2 HTTPS-proxy IPv6 SSL"),
         )
         self.assertEqual([], problems)
 
     def test_reports_old_python(self):
         problems = MODULE.requirement_problems(
             version=(3, 8), os_name="posix", which=lambda _: "/usr/bin/curl",
-            run=self.curl_version("HTTP2"),
         )
         self.assertEqual(["python_version"], problems)
 
@@ -632,26 +611,10 @@ class RequirementChecksTest(unittest.TestCase):
         problems = MODULE.requirement_problems(version=(3, 11), os_name="posix", which=lambda _: None)
         self.assertEqual(["curl_missing"], problems)
 
-    def test_reports_curl_without_http2(self):
-        problems = MODULE.requirement_problems(
-            version=(3, 11), os_name="posix", which=lambda _: "/usr/bin/curl",
-            run=self.curl_version("alt-svc IPv6 SSL"),
-        )
-        self.assertEqual(["curl_http2"], problems)
-
-    def test_reports_curl_that_cannot_run(self):
-        problems = MODULE.requirement_problems(
-            version=(3, 11), os_name="posix", which=lambda _: "/usr/bin/curl",
-            run=mock.Mock(side_effect=OSError("broken")),
-        )
-        self.assertEqual(["curl_http2"], problems)
-
     def test_windows_skips_curl_check(self):
         which = mock.Mock()
-        run = mock.Mock()
-        self.assertEqual([], MODULE.requirement_problems(version=(3, 11), os_name="nt", which=which, run=run))
+        self.assertEqual([], MODULE.requirement_problems(version=(3, 11), os_name="nt", which=which))
         which.assert_not_called()
-        run.assert_not_called()
 
     def test_git_warning_uses_version_and_handles_missing_git(self):
         for stdout, expected in [
@@ -678,17 +641,17 @@ class RequirementChecksTest(unittest.TestCase):
 
     def test_setup_reports_python_tls_before_sign_in(self):
         check_requirements = MODULE.requirement_problems
-        with mock.patch.object(ssl, "HAS_TLSv1_3", False), \
+        with mock.patch.object(ssl, "HAS_TLSv1_2", False), \
                 mock.patch.object(sys, "argv", ["setup"]), \
                 mock.patch.object(MODULE, "requirement_problems", side_effect=lambda: check_requirements(
-                    which=lambda _: "/usr/bin/curl", run=self.curl_version("HTTP2")
+                    which=lambda _: "/usr/bin/curl"
                 )), \
                 mock.patch.object(MODULE, "browser_sign_in") as sign_in, \
                 contextlib.redirect_stderr(io.StringIO()) as stderr:
             self.assertEqual(MODULE.MISSING_REQUIREMENTS_EXIT, MODULE.main())
         sign_in.assert_not_called()
         self.assertIn("requirement:python_tls ", stderr.getvalue())
-        self.assertIn("lacks TLS 1.3", stderr.getvalue())
+        self.assertIn("supports TLS 1.2", stderr.getvalue())
 
     def test_remove_works_even_when_requirements_are_missing(self):
         with tempfile.TemporaryDirectory() as codex_dir, mock.patch.dict(os.environ, CODEX_HOME=codex_dir), \
