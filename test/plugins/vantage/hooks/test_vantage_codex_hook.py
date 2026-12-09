@@ -296,11 +296,29 @@ class VantageCodexHookTest(unittest.TestCase):
         result = self.run_pointer()
         self.assertEqual((0, "", ""), (result.returncode, result.stdout, result.stderr))
 
-    def test_launcher_with_missing_pointer_does_not_discover_cached_hooks(self):
-        self.cached_hook("installed", "0.3.2", "should not run")
-        result = self.run_pointer()
-        self.assertEqual((0, "", ""), (result.returncode, result.stdout, result.stderr))
+    def test_launcher_discovers_cached_hooks_with_missing_or_stale_pointer(self):
+        self.cached_hook("0.5.8", "0.5.8", "new hook")
+        old = self.cached_hook("0.5.5", "0.5.5", "old hook")
+        pointer = self.directory / "codex/vantage/current"
+        launcher = pointer.parent / "hooks/run_vantage_codex_hook.py"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(SCRIPT.with_name(launcher.name).read_bytes())
+        for pointer_state in ("missing", "old", "deleted", "unreadable"):
+            with self.subTest(pointer=pointer_state):
+                if pointer_state == "old":
+                    pointer.write_text(f"{old}\n", encoding="utf-8")
+                elif pointer_state == "deleted":
+                    old.unlink()
+                elif pointer_state == "unreadable":
+                    pointer.write_bytes(b"\xff")
 
+                result = subprocess.run(
+                    [sys.executable, "-I", str(launcher)], env=self.pointer_environment(),
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual((0, "new hook\n", ""), (result.returncode, result.stdout, result.stderr))
+
+    def test_explicit_command_reports_missing_hook(self):
         command = self.run_pointer("status")
         self.assertEqual(1, command.returncode)
         self.assertEqual("Vantage attribution hook is not installed.\n", command.stderr)
@@ -325,8 +343,10 @@ class VantageCodexHookTest(unittest.TestCase):
         )
 
     def test_launcher_rejects_candidates_outside_plugins(self):
-        allowed = self.cached_hook("installed", "0.3.2", "allowed hook")
         home = self.directory / "codex"
+        allowed = home / "plugins/custom-cache/vantage_codex_hook.py"
+        allowed.parent.mkdir(parents=True)
+        allowed.write_text("print('allowed hook')\n", encoding="utf-8")
         outside = home / "plugins-other/vantage_codex_hook.py"
         outside.parent.mkdir()
         outside.write_text("print('outside hook')\n", encoding="utf-8")
