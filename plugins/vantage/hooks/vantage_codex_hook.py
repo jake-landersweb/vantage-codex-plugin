@@ -391,6 +391,7 @@ def git_observation(db, cwd, salt, *, observe=True):
 
 REQUEST = "vantage.request_correlation"
 TURN = "vantage.turn_attribution"
+TURN_EXECUTION_TAGS = ("hooks_ran", "classifier_ran")
 HOOK_EVENTS_ATTRIBUTE = "vantage.plugin.hook_events"
 HOME = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -732,6 +733,17 @@ def enqueue(db, kind, key, attrs, timestamp=None, event_id=None):
     )
 
 
+def encode_snapshot(state):
+    encoded = json.dumps(state, sort_keys=True)
+    if len(encoded.encode()) > 64 * 1024 and len(state["git"]) > 2:
+        state["git"] = state["git"].copy()
+        while len(encoded.encode()) > 64 * 1024 and len(state["git"]) > 2:
+            del state["git"][1]
+            state["omitted_git_observations"] = state.get("omitted_git_observations", 0) + 1
+            encoded = json.dumps(state, sort_keys=True)
+    return encoded
+
+
 def snapshot(
     db, key, *, facts=None, changes=None, tags=None, tag_source="manual", timestamp=None
 ):
@@ -758,34 +770,32 @@ def snapshot(
         else:
             state["tags"][name] = value
             state.setdefault("tag_sources", {})[name] = tag_source
-    encoded = json.dumps(state, sort_keys=True)
-    while len(encoded.encode()) > 64 * 1024 and len(state["git"]) > 2:
-        del state["git"][1]
-        state["omitted_git_observations"] = state.get("omitted_git_observations", 0) + 1
-        encoded = json.dumps(state, sort_keys=True)
+    encoded = encode_snapshot(state)
     if row and previous == encoded:
         return
     db.execute(
         "INSERT OR REPLACE INTO turns VALUES (?,?,?,?,?)", (*key, revision + 1, encoded)
     )
-    classifier_tags = state["tags"]
+    classifier_tags = {name: value for name, value in state["tags"].items() if name not in TURN_EXECUTION_TAGS}
+    execution_tags = {name: "true" for name in TURN_EXECUTION_TAGS if state.get(name) is True}
     ticket = state["git"][-1]["facts"].get("ticket") if state["git"] else None
     git_tags = {"ticket_id": ticket} if ticket and "ticket_id" not in classifier_tags else {}
     github_tags = state.get("github_pr_tags", {})
-    if git_tags or github_tags:
+    if git_tags or github_tags or execution_tags or classifier_tags != state["tags"]:
         if github_tags and any(
             name in classifier_tags and classifier_tags[name] != github_tags.get(name)
             for name in ("pull_request_id", "pull_request_url", "pull_request_provider")
         ):
             github_tags = {}
-        exported = {**state, "tags": {**git_tags, **github_tags, **classifier_tags}}
+        exported = {**state, "tags": {**git_tags, **github_tags, **classifier_tags, **execution_tags}}
         exported.pop("github_pr_tags", None)
         exported["tag_sources"] = {
             **dict.fromkeys(git_tags, "git"),
             **dict.fromkeys(github_tags, "github"),
-            **state.get("tag_sources", {}),
+            **{name: source for name, source in state.get("tag_sources", {}).items() if name not in TURN_EXECUTION_TAGS},
+            **dict.fromkeys(execution_tags, "plugin"),
         }
-        encoded = json.dumps(exported, sort_keys=True)
+        encoded = encode_snapshot(exported)
     attrs = {"revision": revision + 1, "state": encoded}
     if key[0] == "codex":
         events = db.execute(
@@ -1436,7 +1446,7 @@ def handle(db, name, payload, *, buffered_at=None):
             db.execute("INSERT OR REPLACE INTO versions_at VALUES (?,?,?,?)", (name, session, now, version))
             db.execute("INSERT OR REPLACE INTO cli_versions VALUES (?,?,?)", (name, session, version))
         if turn:
-            changes = {"first_seen_ns": now, "first_source": event}
+            changes = {"first_seen_ns": now, "first_source": event, "hooks_ran": True}
             if model:
                 db.execute("INSERT OR IGNORE INTO turn_models VALUES (?,?,?,?)", (*key, model))
                 changes["models"] = [r[0] for r in db.execute(
@@ -1587,7 +1597,8 @@ def main():
                     parser.error("at most 32 dimensions per turn")
                 if args.replace is not None:
                     tags.update({name: None for name in previous if name not in tags})
-                snapshot(db, key, tags=tags, tag_source=args.source)
+                changes = {"classifier_ran": True} if args.source == "inferred" and args.replace is not None else None
+                snapshot(db, key, tags=tags, tag_source=args.source, changes=changes)
                 db.execute("UPDATE prompt_contexts SET classified=1 WHERE agent=? AND session=? AND turn=?", key)
             launch(db, False, force=True)
         elif args.action == "status":

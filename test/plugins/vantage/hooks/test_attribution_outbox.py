@@ -99,6 +99,7 @@ class HookTest(unittest.TestCase):
         _, rows = export.call_args.args
         state = json.loads(rows[-1][1]["state"])
         self.assertEqual(state["tags"], {
+            "hooks_ran": "true",
             "purpose": "development",
             "pull_request_id": "org/core#7",
             "pull_request_url": "https://github.com/org/core/pull/7",
@@ -109,7 +110,7 @@ class HookTest(unittest.TestCase):
         self.assertEqual(state["tag_sources"]["pull_request_title"], "github")
         self.assertNotIn("pull_request_url", self.submit("next"))
         state = json.loads(self.payloads()[-1]["state"])
-        self.assertEqual(state["tags"], {"purpose": "development"})
+        self.assertEqual(state["tags"], {"hooks_ran": "true", "purpose": "development"})
 
     def test_classifier_pr_tags_take_precedence_over_github(self):
         github_tags = {
@@ -163,13 +164,34 @@ class HookTest(unittest.TestCase):
         self.assertIn("Current attribution", context)
         self.assertIn("without reading the classifier or calling the tool", context)
         state = json.loads(self.payloads()[-1]["state"])
-        self.assertEqual(state["tags"], {"pr": "10", "purpose": "development"})
-        self.assertEqual(state["tag_sources"], {"pr": "explicit", "purpose": "inferred"})
+        self.assertEqual(state["tags"], {"hooks_ran": "true", "pr": "10", "purpose": "development"})
+        self.assertEqual(state["tag_sources"], {"hooks_ran": "plugin", "pr": "explicit", "purpose": "inferred"})
         self.tag("next", "--replace", "purpose=research")
         self.assertIn('"purpose": "research"', self.submit("next"))
-        self.assertEqual(json.loads(self.payloads()[-1]["state"])["tags"], {"purpose": "research"})
+        self.assertEqual(json.loads(self.payloads()[-1]["state"])["tags"], {
+            "hooks_ran": "true", "purpose": "research",
+        })
         self.tag("next", "--replace")
         self.assertIn("Current attribution: {}", self.submit("third"))
+
+    def test_classifier_signal_records_empty_saves_without_inheriting_or_accepting_user_values(self):
+        self.submit("first")
+        self.tag("first", "--set", "classifier_ran=true", "--set", "hooks_ran=false")
+        state = json.loads(self.payloads()[-1]["state"])
+        self.assertIs(state["hooks_ran"], True)
+        self.assertNotIn("classifier_ran", state)
+        self.assertEqual(state["tags"], {"hooks_ran": "true"})
+
+        self.tag("first", "--source", "inferred", "--replace")
+        state = json.loads(self.payloads()[-1]["state"])
+        self.assertIs(state["classifier_ran"], True)
+        self.assertEqual(state["tags"], {"hooks_ran": "true", "classifier_ran": "true"})
+        self.assertEqual(state["tag_sources"], {"hooks_ran": "plugin", "classifier_ran": "plugin"})
+
+        self.assertIn("Current attribution: {}", self.submit("next"))
+        inherited = json.loads(self.payloads()[-1]["state"])
+        self.assertEqual(inherited["tags"], {"hooks_ran": "true"})
+        self.assertNotIn("classifier_ran", inherited)
 
     def test_context_changes_and_unclassified_turns_require_classification(self):
         classifier = self.root / "classifier.md"
@@ -293,11 +315,11 @@ class HookTest(unittest.TestCase):
             store.snapshot(self.db, key, tags={"purpose": "research"})
         handle(self.db, "codex", dict(p, hook_event_name="Stop"))
         self.assertEqual(
-            json.loads(self.payloads()[-1]["state"])["tags"], {"purpose": "research"}
+            json.loads(self.payloads()[-1]["state"])["tags"], {"hooks_ran": "true", "purpose": "research"}
         )
         with store.write(self.db):
             store.snapshot(self.db, key, tags={"purpose": None})
-        self.assertEqual(json.loads(self.payloads()[-1]["state"])["tags"], {})
+        self.assertEqual(json.loads(self.payloads()[-1]["state"])["tags"], {"hooks_ran": "true"})
 
     @unittest.skipIf(os.name == "nt", "Windows records model requests through Python")
     def test_shell_spools_model_requests_until_stop(self):
@@ -497,7 +519,10 @@ class HookTest(unittest.TestCase):
     def test_long_git_history_keeps_first_latest_and_tag_revision(self):
         key = ("codex", "s", "t")
         for i in range(160):
-            store.snapshot(self.db, key, facts={"head": str(i), "branch": "feature-" + "a"*450})
+            store.snapshot(
+                self.db, key, facts={"head": str(i), "branch": "feature-" + "a"*450},
+                changes={"hooks_ran": True, "classifier_ran": True},
+            )
         store.snapshot(self.db, key, tags={"ticket":"PLA-123"})
         encoded = self.payloads()[-1]["state"]
         self.assertLessEqual(len(encoded.encode()), 65536)
@@ -505,7 +530,7 @@ class HookTest(unittest.TestCase):
         self.assertEqual(state["git"][0]["facts"]["head"], "0")
         self.assertEqual(state["git"][-1]["facts"]["head"], "159")
         self.assertGreater(state["omitted_git_observations"], 0)
-        self.assertEqual(state["tags"]["ticket"], "PLA-123")
+        self.assertEqual(state["tags"], {"ticket": "PLA-123", "hooks_ran": "true", "classifier_ran": "true"})
 
     def test_recover_unregistered_post_install_session(self):
         when = datetime.datetime.now(datetime.timezone.utc)
@@ -519,7 +544,20 @@ class HookTest(unittest.TestCase):
         with patch.object(store, "HOME", self.root), patch.object(store, "OPT_IN", (ms-1)*1_000_000):
             recover(self.db)
             recover(self.db)
-        self.assertEqual([event["event.name"] for event in self.payloads()], [store.TURN, store.REQUEST])
+        first, request = self.payloads()
+        self.assertEqual((first["event.name"], request["event.name"]), (store.TURN, store.REQUEST))
+        recovered = json.loads(first["state"])
+        self.assertEqual(recovered["tags"], {})
+        self.assertNotIn("hooks_ran", recovered)
+        self.assertNotIn("classifier_ran", recovered)
+
+        with patch.object(store, "git_observation", return_value=(None, None)):
+            handle(self.db, "codex", {"session_id": session, "turn_id": "t",
+                                     "hook_event_name": "Stop", "cli_version": "test"})
+        revised = json.loads(self.payloads()[-1]["state"])
+        self.assertEqual(revised["first_source"], "rollout")
+        self.assertIs(revised["hooks_ran"], True)
+        self.assertEqual(revised["tags"], {"hooks_ran": "true"})
 
     def test_stop_adds_rate_limits_to_matching_recovered_requests(self):
         session = str(uuid.uuid4())
