@@ -73,7 +73,8 @@ GitHub credentials stay with `gh`.
 
 Repository, worktree, branch, and commit attribution use Git. The hook also
 records the default ref when available and the ticket ID when the branch name
-contains exactly one distinct ticket ID, such as `VAN-1234`.
+contains exactly one distinct ticket ID, such as `VAN-1234`. The branch ticket
+fills the `ticket_id` tag when the classifier leaves it unset.
 
 If Git is unavailable, setup shows a warning and continues.
 Usage reporting and classifier tags can still work.
