@@ -111,6 +111,26 @@ class HookTest(unittest.TestCase):
         state = json.loads(self.payloads()[-1]["state"])
         self.assertEqual(state["tags"], {"purpose": "development"})
 
+    def test_classifier_pr_tags_take_precedence_over_github(self):
+        github_tags = {
+            "pull_request_id": "org/core#7",
+            "pull_request_url": "https://github.com/org/core/pull/7",
+            "pull_request_provider": "github",
+            "pull_request_title": "GitHub title",
+        }
+        for pr_id in ("org/core#7", "org/core#8"):
+            with self.subTest(pr_id=pr_id):
+                classifier_tags = {"pull_request_id": pr_id, "pull_request_title": "Classifier title"}
+                store.snapshot(
+                    self.db, ("codex", "s", pr_id), tags=classifier_tags, tag_source="explicit",
+                    changes={"github_pr_tags": github_tags},
+                )
+                state = json.loads(self.payloads()[-1]["state"])
+                expected = {**github_tags, **classifier_tags} if pr_id == github_tags["pull_request_id"] else classifier_tags
+                self.assertEqual(state["tags"], expected)
+                self.assertEqual(state["tag_sources"]["pull_request_id"], "explicit")
+                self.assertEqual(state["tag_sources"]["pull_request_title"], "explicit")
+
     def test_github_lookup_skips_other_hosts_and_tolerates_timeout(self):
         with patch.object(store.subprocess, "run") as gh:
             self.assertEqual(store.github_pr_tags("git.example.org/org/core", "feature", "abc"), {})

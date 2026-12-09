@@ -770,9 +770,15 @@ def snapshot(
     )
     github_tags = state.get("github_pr_tags")
     if github_tags:
-        exported = {**state, "tags": {**state["tags"], **github_tags}}
+        classifier_tags = state["tags"]
+        if any(
+            key in classifier_tags and classifier_tags[key] != github_tags.get(key)
+            for key in ("pull_request_id", "pull_request_url", "pull_request_provider")
+        ):
+            github_tags = {}
+        exported = {**state, "tags": {**github_tags, **classifier_tags}}
         del exported["github_pr_tags"]
-        exported["tag_sources"] = {**state.get("tag_sources", {}), **dict.fromkeys(github_tags, "github")}
+        exported["tag_sources"] = {**dict.fromkeys(github_tags, "github"), **state.get("tag_sources", {})}
         encoded = json.dumps(exported, sort_keys=True)
     attrs = {"revision": revision + 1, "state": encoded}
     if key[0] == "codex":
