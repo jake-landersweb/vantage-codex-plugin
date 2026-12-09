@@ -29,23 +29,16 @@ After editing the plugin, run `./bin/install-local` again to refresh the install
 In Codex, ask **“Set up Vantage telemetry.”** Complete the browser sign-in,
 trust the Vantage hooks in Settings > Hooks, and restart Codex. Setup uses
 the normal Codex home (`~/.codex`, or your existing `CODEX_HOME`) and merges
-the handlers into `hooks.json`. Setup writes the installed hook paths in
-`vantage/current` in preference order. The launcher reads that file and
-session start refreshes it. To disconnect, ask Codex to remove Vantage telemetry.
+the handlers into `hooks.json`. To disconnect, ask Codex to remove Vantage
+telemetry.
 
-If you configured telemetry with a pre-release build, rerun setup and review
-the updated hooks.
+The launcher finds the newest installed Vantage hook in the supported Codex
+plugin caches. For other cache layouts it can still use the paths in
+`vantage/current`.
 
-After a plugin update, the first `SessionStart` can run the previously selected
-version while it refreshes `vantage/current`. Later hook events in that same
-session can use the new version as soon as the pointer changes. The new
-version's `SessionStart` logic runs the next time a session starts or resumes.
-
-If the hook keeps running an older version after a plugin update, or a
-reinstall removes every path in `vantage/current`, ask Codex to **“Set up
-Vantage telemetry”** again with the updated plugin installed. Setup rebuilds
-the pointer using the hook bundled with that plugin, so recovery works even
-when the hook selected by the old pointer can no longer refresh it.
+If you set up telemetry before this launcher change, install the updated plugin
+and ask Codex to **“Set up Vantage telemetry”** again. Setup replaces the
+launcher in `~/.codex/vantage/hooks/` using your existing telemetry connection.
 
 The current pre-release ingest destination is **ingest-staging.vantage.sh**.
 Setup writes the native OTLP logs exporter and the attribution sender's

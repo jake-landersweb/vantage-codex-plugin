@@ -14,6 +14,7 @@ import json
 import os
 from functools import lru_cache
 import re
+import runpy
 import random
 import platform
 import shlex
@@ -411,87 +412,11 @@ def codex_home(env):
     return Path(configured or "~/.codex").expanduser()
 
 
-SEMVER = re.compile(
-    r"^(?:v)?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
-    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
-)
-
-
-def version_key(value):
-    match = SEMVER.fullmatch(value)
-    if not match:
-        return None
-    major, minor, patch, prerelease = match.groups()
-    prerelease_key = ()
-    if prerelease is not None:
-        prerelease_key = tuple(
-            (0, int(part)) if part.isdigit() else (1, part)
-            for part in prerelease.split(".")
-        )
-    return (
-        int(major),
-        int(minor),
-        int(patch),
-        prerelease is None,
-        prerelease_key,
-    )
-
-
-def declared_version(plugin_root):
-    for manifest in (
-        plugin_root / "plugin.json",
-        plugin_root / ".codex-plugin" / "plugin.json",
-    ):
-        try:
-            payload = json.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            continue
-        value = payload.get("version") if isinstance(payload, dict) else None
-        key = version_key(value) if isinstance(value, str) else None
-        if key is not None:
-            return key
-    return None
-
-
-def plugin_roots(env):
-    home = codex_home(env)
-    roots = [PLUGIN_ROOT]
-    for cache_root in (
-        home / "plugins" / "cache" / "workspace-directory" / "vantage",
-        home / "plugins" / "cache" / "vantage-codex-plugin" / "vantage",
-        home / "plugins" / "cache" / "vantage-codex-plugin",
-    ):
-        try:
-            roots.extend(path for path in cache_root.iterdir() if path.is_dir())
-        except OSError:
-            continue
-    return roots
-
-
-def newest_hook(env):
-    """Return installed hook paths in descending order of declared version."""
-    plugins = (codex_home(env) / "plugins").resolve()
-    candidates = []
-    for root in plugin_roots(env):
-        hook = root / "hooks" / "vantage_codex_hook.py"
-        try:
-            resolved = hook.resolve()
-            if not resolved.is_relative_to(plugins) or not resolved.is_file():
-                continue
-            if "\n" in str(resolved) or "\r" in str(resolved):
-                continue
-        except (OSError, RuntimeError, ValueError):
-            continue
-        version = declared_version(root)
-        if version is not None:
-            candidates.append((version, str(root), resolved))
-    return list(dict.fromkeys(hook for _, _, hook in sorted(candidates, reverse=True)))
-
-
 def write_hook_pointer(env):
-    path = codex_home(env) / "vantage" / "current"
-    candidates = newest_hook(env)
+    home = codex_home(env)
+    path = home / "vantage" / "current"
+    launcher = runpy.run_path(str(Path(__file__).with_name("run_vantage_codex_hook.py")))
+    candidates = launcher["installed_hooks"]((home / "plugins").resolve(), (PLUGIN_ROOT,))
     content = "".join(f"{hook}\n" for hook in candidates).encode("utf-8")
     try:
         if path.read_bytes() == content:
