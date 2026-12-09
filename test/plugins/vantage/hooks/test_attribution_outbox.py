@@ -131,6 +131,23 @@ class HookTest(unittest.TestCase):
                 self.assertEqual(state["tag_sources"]["pull_request_id"], "explicit")
                 self.assertEqual(state["tag_sources"]["pull_request_title"], "explicit")
 
+    def test_exports_branch_ticket_with_git_source_and_preserves_classifier_override(self):
+        key = ("codex", "s", "turn")
+        store.snapshot(self.db, key, facts={"branch": "feature/ACME-1", "ticket": "ACME-1"})
+        state = json.loads(self.payloads()[-1]["state"])
+        self.assertEqual(state["tags"], {"ticket_id": "ACME-1"})
+        self.assertEqual(state["tag_sources"], {"ticket_id": "git"})
+
+        store.snapshot(self.db, key, tags={"ticket_id": "ACME-2"}, tag_source="explicit")
+        state = json.loads(self.payloads()[-1]["state"])
+        self.assertEqual(state["tags"], {"ticket_id": "ACME-2"})
+        self.assertEqual(state["tag_sources"], {"ticket_id": "explicit"})
+
+        store.snapshot(self.db, key, tags={"ticket_id": None}, facts={"branch": "main"})
+        state = json.loads(self.payloads()[-1]["state"])
+        self.assertNotIn("ticket_id", state["tags"])
+        self.assertNotIn("ticket_id", state["tag_sources"])
+
     def test_github_lookup_skips_other_hosts_and_tolerates_timeout(self):
         with patch.object(store.subprocess, "run") as gh:
             self.assertEqual(store.github_pr_tags("git.example.org/org/core", "feature", "abc"), {})

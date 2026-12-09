@@ -768,17 +768,23 @@ def snapshot(
     db.execute(
         "INSERT OR REPLACE INTO turns VALUES (?,?,?,?,?)", (*key, revision + 1, encoded)
     )
-    github_tags = state.get("github_pr_tags")
-    if github_tags:
-        classifier_tags = state["tags"]
-        if any(
-            key in classifier_tags and classifier_tags[key] != github_tags.get(key)
-            for key in ("pull_request_id", "pull_request_url", "pull_request_provider")
+    classifier_tags = state["tags"]
+    ticket = state["git"][-1]["facts"].get("ticket") if state["git"] else None
+    git_tags = {"ticket_id": ticket} if ticket and "ticket_id" not in classifier_tags else {}
+    github_tags = state.get("github_pr_tags", {})
+    if git_tags or github_tags:
+        if github_tags and any(
+            name in classifier_tags and classifier_tags[name] != github_tags.get(name)
+            for name in ("pull_request_id", "pull_request_url", "pull_request_provider")
         ):
             github_tags = {}
-        exported = {**state, "tags": {**github_tags, **classifier_tags}}
-        del exported["github_pr_tags"]
-        exported["tag_sources"] = {**dict.fromkeys(github_tags, "github"), **state.get("tag_sources", {})}
+        exported = {**state, "tags": {**git_tags, **github_tags, **classifier_tags}}
+        exported.pop("github_pr_tags", None)
+        exported["tag_sources"] = {
+            **dict.fromkeys(git_tags, "git"),
+            **dict.fromkeys(github_tags, "github"),
+            **state.get("tag_sources", {}),
+        }
         encoded = json.dumps(exported, sort_keys=True)
     attrs = {"revision": revision + 1, "state": encoded}
     if key[0] == "codex":
